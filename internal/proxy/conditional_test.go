@@ -142,6 +142,8 @@ func TestAConditionalCompletionOntoAPlaintextObject(t *testing.T) {
 			assert.True(t, hasKey(attempts[0]))
 			assert.False(t, hasKey(attempts[1]))
 			assert.Equal(t, attempts[0].body, attempts[1].body)
+			assert.True(t, attempts[0].close, "the refused request's connection must not be reused by the replay")
+			assert.True(t, attempts[1].close, "the replay can also be refused")
 		})
 	}
 }

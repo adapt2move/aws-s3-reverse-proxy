@@ -1000,12 +1000,15 @@ All build dependencies and steps are contained in the `Dockerfile`:
 docker build -t aws-s3-reverse-proxy .
 ```
 
-Or directly, with Go 1.27.3 or newer:
+Or directly, with Go 1.27.4 or newer:
 
 ```
 go build ./cmd/aws-s3-reverse-proxy
 go test ./...
 ```
+
+Run the proxy's 5 ms p99 latency check on a quiet machine with
+`TEST_PROXY_LATENCY=1 go test -count=1 -run '^TestAddedLatencyP99$' ./internal/proxy`.
 
 ## Run
 

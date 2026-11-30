@@ -215,6 +215,7 @@ func (s *sseStore) serve(w http.ResponseWriter, r *http.Request) {
 	s.mu.Lock()
 	s.requests = append(s.requests, recordedRequest{
 		method: r.Method, path: r.URL.Path, query: r.URL.Query(), header: r.Header.Clone(), body: string(recordedBody),
+		close: r.Close,
 	})
 	hook, partHook := s.beforeComplete, s.beforePart
 	s.mu.Unlock()

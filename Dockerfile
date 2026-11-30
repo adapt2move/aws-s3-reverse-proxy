@@ -1,4 +1,4 @@
-FROM golang:1.27.3-alpine AS build
+FROM golang:1.27.4-alpine AS build
 
 # build-base (gcc + musl-dev) for cgo. No --platform=$BUILDPLATFORM: this stage
 # runs natively per target platform (emulated under QEMU for arm64), so cgo
@@ -6,12 +6,15 @@ FROM golang:1.27.3-alpine AS build
 RUN apk add -U --no-cache ca-certificates git bash build-base
 
 WORKDIR /app
-COPY . .
+COPY go.mod go.sum ./
+RUN go mod download
+COPY cmd ./cmd
+COPY internal ./internal
 
 RUN CGO_ENABLED=1 go build -o aws-s3-reverse-proxy ./cmd/aws-s3-reverse-proxy && \
     mv ./aws-s3-reverse-proxy /go/bin
 
-FROM alpine:3.24
+FROM alpine:3.24.4
 
 WORKDIR /proxy
 
