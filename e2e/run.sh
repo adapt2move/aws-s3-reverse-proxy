@@ -32,6 +32,10 @@ export E2E_STACK_SSEC_KEY='AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8='
 printf '%s\n' "$E2E_STACK_SSEC_KEY" > secrets/sse-c-key
 
 cleanup() {
+  local status=$?
+  if [[ $status -ne 0 ]]; then
+    "${compose[@]}" logs --tail 200 >&2 || true
+  fi
   if [[ "${E2E_KEEP:-0}" != "1" ]]; then
     "${compose[@]}" down -v --remove-orphans >/dev/null 2>&1 || true
   fi
@@ -40,8 +44,10 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "==> building and starting the stack"
-"${compose[@]}" up -d --build
+echo "==> building the shared proxy image"
+"${compose[@]}" build proxy-http
+echo "==> starting the stack"
+"${compose[@]}" up -d --no-build
 
 wait_for_health() {
   local url=$1 name=$2

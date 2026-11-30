@@ -511,13 +511,40 @@ func TestClosingTheHandlerStopsPendingRefreshes(t *testing.T) {
 func TestARefreshWaitsOutAWriteInFlight(t *testing.T) {
 	h, upstream, o := newFallbackProxy(t, time.Second, withRefreshDelay(20*time.Millisecond))
 	require.Equal(t, http.StatusOK, list(t, h, tenantA, "rws").StatusCode)
+
+	arrived, release := make(chan struct{}), make(chan struct{}, 1)
+	defer close(release)
+	upstream.mu.Lock()
+	upstream.respond = func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/c.csv") {
+			close(arrived)
+			<-release
+		}
+		o.serve(w, r)
+	}
+	upstream.mu.Unlock()
+	slow := make(chan int, 1)
+	go func() { slow <- put(t, h, "/bucket/datasets/2026/c.csv").StatusCode }()
+	select {
+	case <-arrived:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the pending write did not reach the upstream")
+	}
 	require.Equal(t, http.StatusOK, put(t, h, "/bucket/datasets/2026/b.csv").StatusCode)
 
-	o.set(func(o *outage) { o.putDelay = 200 * time.Millisecond })
-	slow := make(chan int)
-	go func() { slow <- put(t, h, "/bucket/datasets/2026/c.csv").StatusCode }()
-	time.Sleep(100 * time.Millisecond)
+	refresh := h.listingRefresh
+	waitFor(t, "the refresh to be deferred", func() bool {
+		refresh.mu.Lock()
+		defer refresh.mu.Unlock()
+		for _, pending := range refresh.pending {
+			if pending.backoff > 0 {
+				return true
+			}
+		}
+		return false
+	})
 	assert.Equal(t, 1, listings(upstream), "nothing is listed while the write is in flight")
+	release <- struct{}{}
 	require.Equal(t, http.StatusOK, <-slow)
 
 	waitFor(t, "the background refresh", func() bool { return h.ListFallback().Stats().Refreshed == 1 })

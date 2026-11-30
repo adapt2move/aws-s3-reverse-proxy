@@ -59,6 +59,7 @@ type recordedRequest struct {
 	query  url.Values
 	header http.Header
 	body   string
+	close  bool
 }
 
 func newFakeUpstream(t *testing.T) *fakeUpstream {

@@ -800,6 +800,11 @@ func (h *Handler) send(ctx context.Context, method string, target *url.URL, rawQ
 	if err != nil {
 		return nil, err
 	}
+	// A conditional completion can leave a closing connection behind.
+	// Keep it out of the pool so an abort after a refusal can use another.
+	if isConditionalCompletion(req) {
+		req.Close = true
+	}
 	return h.transport.RoundTrip(req)
 }
 

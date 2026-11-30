@@ -149,11 +149,19 @@ func hideEncryption(header http.Header) {
 // and the one the proxy's own reads go through, so that an object read is
 // interpreted the same way whoever made it.
 func (h *Handler) roundTrip(req *http.Request) (*http.Response, error) {
+	conditionalCompletion := h.cfg.UpstreamSSECKey != nil && isConditionalCompletion(req)
+	if conditionalCompletion {
+		// MinIO can close the connection after refusing a keyed completion
+		// while the transport still considers it reusable. Keep that
+		// connection out of the pool before replaying this POST.
+		req = req.Clone(req.Context())
+		req.Close = true
+	}
 	resp, err := h.transport.RoundTrip(req)
 	if err != nil {
 		return resp, err
 	}
-	if h.cfg.UpstreamSSECKey != nil && isConditionalCompletion(req) {
+	if conditionalCompletion {
 		return h.retryCompletionWithoutKey(req, resp), nil
 	}
 	if !isObjectRead(req) {

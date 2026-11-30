@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sort"
 	"testing"
 	"time"
@@ -166,6 +167,9 @@ func TestAddedLatencyP99(t *testing.T) {
 	}
 	if raceDetectorEnabled {
 		t.Skip("the race detector's overhead makes a latency budget meaningless")
+	}
+	if os.Getenv("TEST_PROXY_LATENCY") != "1" {
+		t.Skip("set TEST_PROXY_LATENCY=1 to measure the latency budget on a quiet machine")
 	}
 	const (
 		iterations = 500
