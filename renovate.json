@@ -1,0 +1,24 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "packageRules": [
+    {
+      "description": "Raise the runtime APK minimums together as fixes reach Alpine 3.24.",
+      "matchManagers": ["dockerfile"],
+      "matchDatasources": ["apk"],
+      "matchPackageNames": ["libcrypto3", "libssl3", "zlib"],
+      "registryUrls": ["https://dl-cdn.alpinelinux.org/alpine/v3.24/main"],
+      "rangeStrategy": "bump",
+      "minimumReleaseAge": null,
+      "groupName": "Alpine runtime packages",
+      "groupSlug": "alpine-runtime-packages",
+      "commitMessageTopic": "Alpine runtime packages"
+    },
+    {
+      "description": "When changing the Alpine release branch, change the APK registry in the same PR.",
+      "matchManagers": ["dockerfile"],
+      "matchDatasources": ["docker"],
+      "matchPackageNames": ["alpine"],
+      "allowedVersions": "/^3\\.24\\.[0-9]+$/"
+    }
+  ]
+}
