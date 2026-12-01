@@ -18,7 +18,13 @@ FROM alpine:3.24.4
 
 WORKDIR /proxy
 
-RUN addgroup -S proxygroup && adduser -S proxyuser -G proxygroup
+# The stable APK repository can ship security fixes before the base tag is rebuilt.
+# Use minimum versions because Alpine replaces older APK revisions in the repository.
+RUN apk add --no-cache --upgrade \
+      'libcrypto3>=3.5.10-r0' \
+      'libssl3>=3.5.10-r0' \
+      'zlib>=1.4-r0' && \
+    addgroup -S proxygroup && adduser -S proxyuser -G proxygroup
 
 USER proxyuser
 
