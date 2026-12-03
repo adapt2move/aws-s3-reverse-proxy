@@ -94,6 +94,23 @@ func (x *Index) crawlScope(ctx context.Context, s Scope) error {
 		// A purge or a newer crawl superseded this crawl.
 		return nil
 	}
+	// A crawl may have read a page before a confirmed write updated it.
+	// Apply those writes before replacing the current inventory.
+	for key, m := range x.dirty {
+		if m.change != nil && m.ended >= startSeq && strings.HasPrefix(key, s.full()) {
+			g.apply(m.change)
+		}
+	}
+	budget = x.maxBytes
+	for other, live := range x.gens {
+		if other != s {
+			budget -= live.bytes
+		}
+	}
+	if g.bytes > budget {
+		x.crawlFailures.Add(1)
+		return errors.New("the updated inventory exceeds the memory left for it")
+	}
 	x.gens[s] = g
 	delete(x.refused, s)
 	return nil
@@ -127,16 +144,6 @@ type listPage struct {
 // list pages through one scope and returns the inventory, checked.
 func (x *Index) list(ctx context.Context, s Scope, budget int64) (*generation, error) {
 	g := &generation{scope: s}
-	interned := map[string]string{}
-	intern := func(v string) string {
-		if w, ok := interned[v]; ok {
-			return w
-		}
-		interned[v] = v
-		g.bytes += int64(len(v))
-		return v
-	}
-	owners := map[Owner]*Owner{}
 	token, last := "", ""
 	for page := 1; ; page++ {
 		query := url.Values{
@@ -196,17 +203,12 @@ func (x *Index) list(ctx context.Context, s Scope, budget int64) (*generation, e
 				Size:         size,
 				LastModified: c.LastModified,
 				ETag:         c.ETag,
-				StorageClass: intern(c.StorageClass),
+				StorageClass: c.StorageClass,
 			}
 			if c.Owner != nil {
-				o := Owner{ID: c.Owner.ID, DisplayName: c.Owner.DisplayName}
-				if owners[o] == nil {
-					owners[o] = &o
-					g.bytes += int64(len(o.ID) + len(o.DisplayName) + 32)
-				}
-				e.Owner = owners[o]
+				e.Owner = &Owner{ID: c.Owner.ID, DisplayName: c.Owner.DisplayName}
 			}
-			g.bytes += int64(entryOverhead + len(e.Key) + len(e.LastModified) + len(e.ETag))
+			g.bytes += entryCost(e)
 			if g.bytes > budget {
 				return nil, fmt.Errorf("page %d: the inventory exceeds the memory left for it (%d bytes)", page, budget)
 			}

@@ -145,6 +145,9 @@ func (x *Index) Answer(q Query) (*Answer, error) {
 				continue
 			}
 		}
+		if q.FetchOwner && entries[i].optimistic {
+			return nil, ErrUnsupported
+		}
 		contents = append(contents, entries[i])
 		lastPrefix = false
 		i++

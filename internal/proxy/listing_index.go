@@ -9,9 +9,9 @@ package proxy
 // from the last complete inventory of the configured scope instead. See
 // internal/listindex for what keeps that consistent.
 //
-// It changes nothing while the object store answers: the request goes
-// upstream first, always, and a refusal (4xx) is passed on. What it adds on
-// the live path is the translation of its own continuation tokens. A client
+// Listings go upstream first unless the timeout is zero and the index can
+// answer. What the index adds on the live path is the translation of its
+// own continuation tokens. A client
 // paging through an answer the index gave holds a token the object store has
 // never seen; once the object store is back, the next page is asked of it as
 // a start-after at the token's position, and the answer is trimmed to what
@@ -33,6 +33,7 @@ import (
 	"strconv"
 	"time"
 
+	"github.com/Kriechi/aws-s3-reverse-proxy/internal/listcache"
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/listindex"
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/s3"
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/sigv4"
@@ -41,6 +42,46 @@ import (
 // listingIndexed is the X-Cache value and access-log result of a listing
 // answered from the prefix index.
 const listingIndexed = "index"
+
+// endResponseListingWrite releases the listing claim before the response is
+// sent. Successful PUTs and DELETEs can repair the index immediately, using
+// the decoded upload size and the metadata returned by the object store.
+func (h *Handler) endResponseListingWrite(st *requestState, status int, header http.Header, size int64) {
+	outcome := writeOutcome(status)
+	if h.cfg.ListIndex == nil || status < 200 || status >= 300 {
+		h.endListingWrite(st.listingWrite, outcome)
+		return
+	}
+	var entry *listindex.Entry
+	switch st.operation.Kind {
+	case s3.PutObject:
+		etag := s3.NormalizeETag(header.Get("ETag"))
+		if etag == "" || size < 0 {
+			h.endListingWrite(st.listingWrite, outcome)
+			return
+		}
+		modified, err := http.ParseTime(header.Get("Date"))
+		if err != nil {
+			modified = time.Now().Truncate(time.Second)
+		}
+		storageClass := header.Get("X-Amz-Storage-Class")
+		if storageClass == "" {
+			storageClass = "STANDARD"
+		}
+		entry = &listindex.Entry{
+			ETag: etag, Size: size, StorageClass: storageClass,
+			LastModified: modified.UTC().Format("2006-01-02T15:04:05.000Z"),
+		}
+	case s3.DeleteObject:
+	default:
+		h.endListingWrite(st.listingWrite, outcome)
+		return
+	}
+	stale := st.listingWrite.EndWithConfirmation(listcache.Answered, func(key string) {
+		h.cfg.ListIndex.Confirm(key, entry)
+	})
+	h.listingRefresh.schedule(stale)
+}
 
 // openIndexCursor replaces one of the index's continuation tokens in an
 // upstream listing query with the position it names, as a start-after the

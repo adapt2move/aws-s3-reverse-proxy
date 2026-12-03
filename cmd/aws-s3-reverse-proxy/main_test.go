@@ -217,11 +217,11 @@ func TestBuildProxyWiresTheListingFallbackWhenAskedTo(t *testing.T) {
 	assert.Equal(t, int64(1<<20), handler.ListFallback().Stats().Capacity)
 }
 
-// A zero timeout would answer every listing from memory and a zero age would
-// never answer one; neither is what turning the fallback on means.
+// Zero enables index-first mode. Negative timeouts and unbounded cache
+// settings are still invalid.
 func TestStartupRejectsAListingFallbackWithoutBounds(t *testing.T) {
 	for name, unset := range map[string]func(*config.Options){
-		"timeout":   func(o *config.Options) { o.ListFallbackTimeout = 0 },
+		"timeout":   func(o *config.Options) { o.ListFallbackTimeout = -time.Second },
 		"max age":   func(o *config.Options) { o.ListFallbackMaxAge = 0 },
 		"max bytes": func(o *config.Options) { o.ListFallbackMaxBytes = 0 },
 		"refresh":   func(o *config.Options) { o.ListFallbackRefreshDelay = -time.Second },

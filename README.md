@@ -691,7 +691,7 @@ underneath works: [How the cache stores objects](docs/cache-storage.md).
 
 With `--list-fallback`, a listing the object store does not answer within one
 second, or fails with a server error, is answered with the last answer the
-object store gave to it. Listings still always go to the object store first;
+object store gave to it. With a positive timeout listings go to the object store first;
 every write through the proxy drops the remembered listings it affects, and
 refreshes them in the background once writes have settled. It is off by
 default, because writes that bypass this process can be missing from such an
@@ -702,9 +702,10 @@ Flags, consistency rules and metrics: [docs/listing-fallback.md](docs/listing-fa
 With `--list-index-scope` as well, the proxy keeps a complete inventory of the
 keys under the configured upstream prefixes, crawled in the background, and
 answers from it the listings the fallback has no answer to — a sub-folder
-nobody listed before the outage, the next page of one. Writes through the
-proxy keep the pages they may have changed from being answered until the next
-crawl; see [docs/list-index.md](docs/list-index.md).
+nobody listed before the outage, the next page of one. Successful single-object
+PUTs and DELETEs update the inventory between daily crawls. Set
+`--list-fallback-timeout=0` to serve an available index page before making a
+live request. See [docs/list-index.md](docs/list-index.md).
 
 ## Upstream encryption (SSE-C)
 
@@ -994,9 +995,6 @@ second cost a transfer.
   * `UploadPartCopy`, copies across buckets or of a version, and `CopyObject`
     with `REPLACE` metadata or conditions.
   * Bucket-level administration through the proxy.
-  * Answering listings from a cache while the object store is up. The
-    [listing fallback](#listing-fallback) and the list index only answer when
-    it does not.
 
 ## Releases
 

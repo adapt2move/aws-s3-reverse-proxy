@@ -161,14 +161,16 @@ type Index struct {
 // mark is one written key. inflight counts the writes to it that have not
 // ended; ended is the sequence number at which the last one did.
 type mark struct {
-	inflight int
-	ended    uint64
+	inflight  int
+	ended     uint64
+	contested bool
+	change    *confirmedChange
 }
 
 // dirtyFor reports whether the key may have changed since a crawl with this
 // start began.
 func (m *mark) dirtyFor(startSeq uint64) bool {
-	return m.inflight > 0 || m.ended >= startSeq
+	return m.inflight > 0 || (m.change == nil && m.ended >= startSeq)
 }
 
 // generation is one published inventory of one scope.
@@ -189,6 +191,9 @@ type Entry struct {
 	ETag         string
 	StorageClass string
 	Owner        *Owner
+
+	// optimistic entries have no owner in the PUT response.
+	optimistic bool
 }
 
 // Owner is an object's owner, as fetch-owner reports it.
@@ -340,6 +345,7 @@ func (x *Index) Claimed(keys []string) {
 			m = &mark{}
 			x.dirty[key] = m
 		}
+		m.contested = m.contested || m.inflight > 0
 		m.inflight++
 	}
 	x.foldLocked()
@@ -367,6 +373,10 @@ func (x *Index) Released(keys []string) {
 			m.inflight--
 		}
 		m.ended = x.seq
+		m.change = nil
+		if m.inflight == 0 {
+			m.contested = false
+		}
 	}
 	x.foldLocked()
 }
@@ -408,21 +418,21 @@ func (x *Index) foldLocked() {
 // progress, of the scopes covering them began.
 func (x *Index) collectLocked() {
 	for key, m := range x.dirty {
-		if m.inflight == 0 && !x.neededLocked(key, m.ended) {
+		if m.inflight == 0 && !x.neededLocked(key, m) {
 			delete(x.dirty, key)
 		}
 	}
 }
 
-func (x *Index) neededLocked(key string, ended uint64) bool {
+func (x *Index) neededLocked(key string, m *mark) bool {
 	for _, s := range x.scopes {
 		if !strings.HasPrefix(key, s.full()) {
 			continue
 		}
-		if g := x.gens[s]; g != nil && g.startSeq <= ended {
+		if g := x.gens[s]; m.change == nil && g != nil && g.startSeq <= m.ended {
 			return true
 		}
-		if start := x.crawling[s]; start != 0 && start <= ended {
+		if start := x.crawling[s]; start != 0 && start <= m.ended {
 			return true
 		}
 	}

@@ -417,23 +417,80 @@ func TestATokenTheObjectStoreMintedIsNotAnsweredFromTheIndex(t *testing.T) {
 	assert.Equal(t, http.StatusInternalServerError, resp.StatusCode, "its position is never guessed")
 }
 
-func TestAWriteThroughTheProxyKeepsItsPagesFromTheIndex(t *testing.T) {
+func TestConfirmedPutAndDeleteUpdateTheIndexWithoutACrawl(t *testing.T) {
 	h, _, store, index := newIndexedProxy(t, time.Second)
 	crawl(t, index)
 
-	require.Equal(t, http.StatusOK, put(t, h, "/bucket/datasets/2027/c.csv").StatusCode)
+	write := do(t, h, clientRequest{
+		method: http.MethodPut, target: "/bucket/datasets/2027/c.csv",
+		tenant: tenantA, level: "rw", body: []byte("new object"),
+	}).Result()
+	require.Equal(t, http.StatusOK, write.StatusCode)
+	down(store)
+	resp, p, body := listQuery(t, h, tenantA, "rw", "list-type=2&prefix=datasets/2027/")
+	require.Equal(t, http.StatusOK, resp.StatusCode, body)
+	assert.Equal(t, "INDEX", resp.Header.Get("X-Cache"))
+	assert.Equal(t, []string{"datasets/2027/b.csv", "datasets/2027/c.csv"}, p.Keys)
+	assert.Contains(t, body, "<Size>10</Size>")
+	assert.Contains(t, body, "<StorageClass>STANDARD</StorageClass>")
+	assert.Equal(t, uint64(1), index.Stats().Crawls)
+
+	deleted := do(t, h, clientRequest{
+		method: http.MethodDelete, target: "/bucket/datasets/2027/b.csv",
+		tenant: tenantA, level: "rw",
+	}).Result()
+	require.Equal(t, http.StatusNoContent, deleted.StatusCode)
+	resp, p, _ = listQuery(t, h, tenantA, "rw", "list-type=2&prefix=datasets/2027/")
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, []string{"datasets/2027/c.csv"}, p.Keys)
+	assert.Equal(t, uint64(1), index.Stats().Crawls)
+}
+
+func TestZeroTimeoutUsesAnAvailableIndexWithoutContactingUpstream(t *testing.T) {
+	h, upstream, store, index := newIndexedProxy(t, 0)
+	const query = "list-type=2&prefix=datasets/2027/"
+	resp, _, _ := listQuery(t, h, tenantA, "rw", query)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Empty(t, resp.Header.Get("X-Cache"))
+	require.Equal(t, 1, h.ListFallback().Stats().Entries)
+	crawl(t, index)
+	before := upstream.count()
+	resp, p, _ := listQuery(t, h, tenantA, "rw", query)
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "INDEX", resp.Header.Get("X-Cache"))
+	assert.Equal(t, []string{"datasets/2027/b.csv"}, p.Keys)
+	assert.Equal(t, before, upstream.count())
+
+	resp, p, _ = listQuery(t, h, tenantB, "rw", "list-type=2&prefix=datasets/2026/")
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Empty(t, resp.Header.Get("X-Cache"))
+	assert.Equal(t, []string{"datasets/2026/theirs.csv"}, p.Keys)
+	assert.Equal(t, before+1, upstream.count())
+
+	down(store)
+	resp, _, _ = listQuery(t, h, tenantB, "rw", "list-type=2&prefix=datasets/2026/")
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "FALLBACK", resp.Header.Get("X-Cache"))
+}
+
+func TestAnAmbiguousPutLeavesThePageDirtyEvenInIndexFirstMode(t *testing.T) {
+	h, upstream, store, index := newIndexedProxy(t, 0)
+	crawl(t, index)
+	upstream.mu.Lock()
+	upstream.respond = func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodPut {
+			w.Header().Set("ETag", `"unconfirmed"`)
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		store.serve(w, r)
+	}
+	upstream.mu.Unlock()
+	require.Equal(t, http.StatusInternalServerError, put(t, h, "/bucket/datasets/2027/c.csv").StatusCode)
 	down(store)
 	resp, _, _ := listQuery(t, h, tenantA, "rw", "list-type=2&prefix=datasets/2027/")
-	assert.Equal(t, http.StatusInternalServerError, resp.StatusCode, "the inventory predates the write")
-	resp, _, _ = listQuery(t, h, tenantA, "rw", "list-type=2&prefix=datasets/2026/")
-	assert.Equal(t, "INDEX", resp.Header.Get("X-Cache"), "other pages are still answered")
-
-	up(store)
-	crawl(t, index)
-	down(store)
-	resp, p, _ := listQuery(t, h, tenantA, "rw", "list-type=2&prefix=datasets/2027/")
-	require.Equal(t, http.StatusOK, resp.StatusCode)
-	assert.Equal(t, []string{"datasets/2027/b.csv", "datasets/2027/c.csv"}, p.Keys, "a crawl after the write answers again")
+	assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
+	assert.Empty(t, resp.Header.Get("X-Cache"))
 }
 
 func TestABatchDeleteAndACopyKeepTheirPagesFromTheIndex(t *testing.T) {

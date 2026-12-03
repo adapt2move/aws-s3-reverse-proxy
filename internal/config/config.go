@@ -153,7 +153,7 @@ func Parse() Options {
 	// The listing fallback trades consistency for availability during an
 	// outage, so it is never on unless somebody asked for it.
 	kingpin.Flag("list-fallback", "remember the last answer to each listing and serve it when the object store does not answer within --list-fallback-timeout or fails with a server error (env - LIST_FALLBACK)").Envar("LIST_FALLBACK").Default("false").BoolVar(&opts.ListFallback)
-	kingpin.Flag("list-fallback-timeout", "how long a listing with a remembered answer waits for the object store before that answer is served instead (env - LIST_FALLBACK_TIMEOUT)").Envar("LIST_FALLBACK_TIMEOUT").Default("1s").DurationVar(&opts.ListFallbackTimeout)
+	kingpin.Flag("list-fallback-timeout", "how long to wait for the object store before answering a listing locally; 0 prefers a usable prefix index without a live call (env - LIST_FALLBACK_TIMEOUT)").Envar("LIST_FALLBACK_TIMEOUT").Default("1s").DurationVar(&opts.ListFallbackTimeout)
 	kingpin.Flag("list-fallback-max-age", "how old a remembered listing may be and still be served; it bounds how long a write that bypassed this proxy can be missing from one (env - LIST_FALLBACK_MAX_AGE)").Envar("LIST_FALLBACK_MAX_AGE").Default("1h").DurationVar(&opts.ListFallbackMaxAge)
 	kingpin.Flag("list-fallback-max-bytes", "how much memory remembered listings may occupy (env - LIST_FALLBACK_MAX_BYTES)").Envar("LIST_FALLBACK_MAX_BYTES").Default("67108864").Int64Var(&opts.ListFallbackMaxBytes)
 	kingpin.Flag("list-fallback-refresh-delay", "how long writes under a prefix have to settle before the remembered listings they dropped are listed again in the background; 0 leaves them dropped until a client lists them (env - LIST_FALLBACK_REFRESH_DELAY)").Envar("LIST_FALLBACK_REFRESH_DELAY").Default("1s").DurationVar(&opts.ListFallbackRefreshDelay)
@@ -162,8 +162,8 @@ func Parse() Options {
 	// a scope is named.
 	kingpin.Flag("list-index-scope", "bucket/prefix to keep a complete key inventory of in memory, for answering listings the object store does not answer and the listing fallback has no answer to; repeatable, the prefix is the upstream one, tenant prefix included; requires --list-fallback (env - LIST_INDEX_SCOPES, one per line)").Envar("LIST_INDEX_SCOPES").PlaceHolder("bucket/tenant/").StringsVar(&opts.ListIndexScopes)
 	kingpin.Flag("list-index-max-bytes", "how much memory the list index may occupy, all scopes together (env - LIST_INDEX_MAX_BYTES)").Envar("LIST_INDEX_MAX_BYTES").Default("134217728").Int64Var(&opts.ListIndexMaxBytes)
-	kingpin.Flag("list-index-max-age", "how old an inventory may be, counted from the start of its crawl, and still be answered from (env - LIST_INDEX_MAX_AGE)").Envar("LIST_INDEX_MAX_AGE").Default("1h").DurationVar(&opts.ListIndexMaxAge)
-	kingpin.Flag("list-index-interval", "pause between two rounds of inventory crawls (env - LIST_INDEX_INTERVAL)").Envar("LIST_INDEX_INTERVAL").Default("5m").DurationVar(&opts.ListIndexInterval)
+	kingpin.Flag("list-index-max-age", "how old an inventory may be, counted from the start of its crawl, and still be answered from (env - LIST_INDEX_MAX_AGE)").Envar("LIST_INDEX_MAX_AGE").Default("48h").DurationVar(&opts.ListIndexMaxAge)
+	kingpin.Flag("list-index-interval", "pause between two rounds of inventory crawls (env - LIST_INDEX_INTERVAL)").Envar("LIST_INDEX_INTERVAL").Default("24h").DurationVar(&opts.ListIndexInterval)
 	kingpin.Flag("list-index-scan-timeout", "how long one crawl of one scope may take before it is abandoned (env - LIST_INDEX_SCAN_TIMEOUT)").Envar("LIST_INDEX_SCAN_TIMEOUT").Default("10m").DurationVar(&opts.ListIndexScanTimeout)
 
 	kingpin.Flag("max-clock-skew", "how far X-Amz-Date may be from this clock in either direction (env - MAX_CLOCK_SKEW)").Envar("MAX_CLOCK_SKEW").Default("15m").DurationVar(&opts.MaxClockSkew)

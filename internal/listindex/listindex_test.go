@@ -542,6 +542,40 @@ func TestAWriteDuringACrawlStaysDirtyAfterIt(t *testing.T) {
 	assert.NoError(t, err)
 }
 
+func TestAnOverlappingCrawlKeepsConfirmedChanges(t *testing.T) {
+	s := newStore("acme/a", "acme/b")
+	x, _ := newIndex(t, s)
+	ctx := context.Background()
+	require.NoError(t, x.Crawl(ctx))
+	s.during = func(page int) {
+		if page != 2 {
+			return
+		}
+		x.Claimed([]string{"bucket/acme/a", "bucket/acme/c"})
+		x.Confirm("bucket/acme/a", nil)
+		x.Confirm("bucket/acme/c", &Entry{ETag: `"new"`, Size: 10})
+	}
+	require.NoError(t, x.Crawl(ctx))
+	p, err := ask(t, x, "list-type=2&prefix=acme/", nil, "")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"acme/b", "acme/c"}, p.Keys)
+	assert.Zero(t, x.Stats().DirtyKeys)
+	_, err = ask(t, x, "list-type=2&prefix=acme/&fetch-owner=true", nil, "")
+	assert.ErrorIs(t, err, ErrUnsupported)
+}
+
+func TestContestedWritesStayDirtyRegardlessOfCompletionOrder(t *testing.T) {
+	x, _ := newIndex(t, newStore("acme/a"))
+	require.NoError(t, x.Crawl(context.Background()))
+	const key = "bucket/acme/a"
+	x.Claimed([]string{key})
+	x.Claimed([]string{key})
+	x.Confirm(key, nil)
+	x.Confirm(key, &Entry{ETag: `"new"`, Size: 10})
+	_, err := ask(t, x, "list-type=2&prefix=acme/", nil, "")
+	assert.ErrorIs(t, err, ErrDirty)
+}
+
 func TestAWriteStillInFlightIsNeverCleared(t *testing.T) {
 	x, _ := newIndex(t, newStore(tree...))
 	key := []string{"bucket/acme/a.csv"}

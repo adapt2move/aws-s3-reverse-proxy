@@ -74,9 +74,26 @@ type listingAnswer struct {
 // listing whose headers arrive on time and whose body never does has not been
 // answered either.
 func (h *Handler) forwardListing(req *http.Request, st *requestState) (*http.Response, error) {
+	if h.cfg.ListFallbackTimeout == 0 && h.cfg.ListIndex != nil {
+		if indexed, err := h.answerFromIndex(req, st); err == nil {
+			return indexed, nil
+		}
+	}
 	key, scope := listingKeyFor(req.URL, st), listingScopeFor(st)
 	remembered := h.cfg.ListFallback.Get(key)
 	capture := h.cfg.ListFallback.Begin(key, scope, req.URL.String())
+
+	if h.cfg.ListFallbackTimeout == 0 {
+		// With no index page to serve, try the upstream normally. Exact
+		// remembered answers remain available on upstream failure.
+		answer := h.fetchListing(req, st.maxRewriteSize)
+		answer.settle(capture)
+		if answer.failed() && !errors.Is(answer.err, errListingTooLarge) && remembered != nil {
+			st.cacheResult = listingFallback
+			return servedListing(req, remembered.Header, remembered.Body, remembered.Age), nil
+		}
+		return answer.resp, answer.err
+	}
 
 	if remembered == nil && !h.indexCovers(req, st) {
 		// With nothing to fall back on, there is nothing to gain from giving

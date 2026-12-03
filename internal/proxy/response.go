@@ -60,7 +60,7 @@ func (h *Handler) modifyResponse(resp *http.Response) error {
 	// End, which also covers every request that never gets a response.
 	if st.operation.Kind != s3.CompleteMultipartUpload {
 		st.mutation.End()
-		h.endListingWrite(st.listingWrite, writeOutcome(resp.StatusCode))
+		h.endResponseListingWrite(st, resp.StatusCode, resp.Header, resp.Request.ContentLength)
 	} else if h.cfg.ListFallback != nil && writeOutcome(resp.StatusCode) == listcache.Answered {
 		// The completion's body tells the client the object exists before
 		// ServeHTTP gets to end the claim, so the listings that would not
