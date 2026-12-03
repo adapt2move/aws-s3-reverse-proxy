@@ -8,7 +8,7 @@ object store is also unreachable, the remaining pod has a warm cache — objects
 with their headers, ranges of them, and remembered listings — to answer from.
 
 It is off by default and supports exactly two pods. Its dedicated listener
-serves decrypted objects over TLS to callers with the shared token and
+serves decrypted objects to callers with the shared token and
 configured peer name.
 
 Nothing a client does ever waits for the peer. A write is acknowledged as soon
@@ -23,11 +23,20 @@ in `internal/proxy/peer.go`.
 
 ## What travels, and how
 
-Each pod listens on `--peer-listen-addr` (default `:8101`) for gRPC over TLS
-1.3. The client verifies the peer server certificate and hostname. Every RPC
-authenticates the sending pod with the shared token (`PEER_SYNC_TOKEN`) and
-checks its configured peer name. Only `https://` peer addresses are accepted
-because the channel carries decrypted SSE-C object data and the shared token.
+Each pod listens on `--peer-listen-addr` (default `:8101`) for gRPC. By
+default, TLS 1.3 protects the transport and clients verify the server
+certificate and hostname. Every RPC authenticates the sending pod with the
+shared token (`PEER_SYNC_TOKEN`) and checks its configured peer name.
+
+Set `--peer-sync-allow-plaintext` only where the network independently protects
+the peer connection. The RPC carries both the shared token and decrypted SSE-C
+object data. For Cilium WireGuard, enforce placement on separate nodes and
+restrict the peer port to the proxy pods. In this mode use `http://` peer URLs
+and omit all peer TLS settings. The peer token remains required.
+
+The transport is selected at startup. Peers using different transport modes
+cannot sync during a rolling change. Account for the resulting replication gap
+or prepare a separate pair on the new transport before switching clients.
 
 Invalidation batches and the warm-up catalog use Protobuf. The catalog streams
 in pages of up to 128 entries with a 64 MiB total encoded size limit. Copies
@@ -158,9 +167,10 @@ queued announcements are delivered, or the overflow is a gap.
 | Flag (env) | Default | Meaning |
 | --- | --- | --- |
 | `--peer-sync` (`PEER_SYNC`) | `false` | turn it on; needs `--cache-dir` or `--list-fallback` |
-| `--peer-listen-addr` (`PEER_LISTEN_ADDR`) | `:8101` | the gRPC listener peers sync through over TLS |
+| `--peer-listen-addr` (`PEER_LISTEN_ADDR`) | `:8101` | the gRPC listener peers sync through |
 | `--peer-sync-self` (`PEER_SYNC_SELF`) | the hostname | this pod's name |
-| `--peer-sync-peers` (`PEER_SYNC_PEERS`) | — | `https://` base URLs of both pods' listeners, comma-separated; this pod's own is skipped. A pod's name is the first label of its host, or say it as `name=https://…` |
+| `--peer-sync-peers` (`PEER_SYNC_PEERS`) | — | repeat once per pod. Use `https://` for TLS or `http://` with plaintext enabled. A pod's name is the first DNS label or an explicit `name=` prefix |
+| `--peer-sync-allow-plaintext` (`PEER_SYNC_ALLOW_PLAINTEXT`) | `false` | use gRPC on a network that independently secures the peer path |
 | `--peer-tls-cert-file`, `--peer-tls-key-file` (`PEER_TLS_CERT_FILE`, `PEER_TLS_KEY_FILE`) | — | server certificate, reloaded when the files change |
 | `--peer-tls-ca-file` (`PEER_TLS_CA_FILE`) | — | CA that issued the peers' certificates |
 | `--peer-sync-queue` (`PEER_SYNC_QUEUE`) | `4096` | distinct keys that may wait to be announced |
@@ -197,11 +207,12 @@ stable name and address, which is all the discovery this needs — no access to
 the Kubernetes API:
 
 ```yaml
+args:
+  - --peer-sync-peers=https://s3proxy-0.s3proxy-peers.storage.svc:8101
+  - --peer-sync-peers=https://s3proxy-1.s3proxy-peers.storage.svc:8101
 env:
   - name: PEER_SYNC
     value: "true"
-  - name: PEER_SYNC_PEERS
-    value: https://s3proxy-0.s3proxy-peers.storage.svc:8101,https://s3proxy-1.s3proxy-peers.storage.svc:8101
   - name: PEER_TLS_CERT_FILE
     value: /etc/s3proxy/peer-tls/tls.crt
   - name: PEER_TLS_KEY_FILE

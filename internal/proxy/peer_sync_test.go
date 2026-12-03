@@ -420,11 +420,28 @@ func eventually(t *testing.T, what string, condition func() bool) {
 
 const peerObject = "/bucket/datasets/2026/peer.csv"
 
+func plaintextPeers() map[string]podSetup {
+	setup := podSetup{sync: func(o *peersync.Options) {
+		o.AllowPlaintext = true
+		o.ServerTLS, o.ClientTLS = nil, nil
+		for i, peer := range o.Peers {
+			o.Peers[i] = strings.Replace(peer, "https://", "http://", 1)
+		}
+	}}
+	return map[string]podSetup{"a": setup, "b": setup}
+}
+
 // The point of it all: one pod caches an object and a listing, the other
 // copies both, and keeps answering them — whole, in ranges, and listed — when
 // the object store is down.
 func TestAPeerCopyAnswersThroughAnOutage(t *testing.T) {
-	c, a, b := newCluster(t, nil)
+	t.Run("TLS", func(t *testing.T) { peerCopyAnswersThroughAnOutage(t, nil) })
+	t.Run("plaintext opt-in", func(t *testing.T) { peerCopyAnswersThroughAnOutage(t, plaintextPeers()) })
+}
+
+func peerCopyAnswersThroughAnOutage(t *testing.T, setups map[string]podSetup) {
+	t.Helper()
+	c, a, b := newCluster(t, setups)
 	c.store.put(upstreamPath(peerObject), "id,value\n1,one\n2,two\n")
 
 	warm := a.get(t, peerObject, nil)
@@ -773,6 +790,25 @@ func TestThePeerListenerIsClosedToEverybodyElse(t *testing.T) {
 	}
 }
 
+func TestPlaintextPeerRPCStillRequiresTheSecret(t *testing.T) {
+	c, _, _ := newCluster(t, plaintextPeers())
+	conn, err := grpc.NewClient(c.addrs["a"], grpc.WithTransportCredentials(insecure.NewCredentials()))
+	require.NoError(t, err)
+	defer conn.Close()
+	ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+	defer cancel()
+	ctx = metadata.AppendToOutgoingContext(ctx, "x-peer-from", "b", "x-peer-boot", "test")
+	client := peerpb.NewCacheSyncClient(conn)
+	for _, token := range []string{"", "wrong-secret"} {
+		attempt := ctx
+		if token != "" {
+			attempt = metadata.AppendToOutgoingContext(attempt, "x-peer-token-bin", token)
+		}
+		_, err := client.Deliver(attempt, &peerpb.Batch{})
+		require.Equal(t, codes.Unauthenticated, status.Code(err))
+	}
+}
+
 // Peer sync refuses to start without TLS and a token, and with plain http.
 func TestPeerSyncRefusesAnInsecureConfiguration(t *testing.T) {
 	certFile, keyFile, caFile := pki(t)
@@ -788,7 +824,12 @@ func TestPeerSyncRefusesAnInsecureConfiguration(t *testing.T) {
 	defer syncer.Close(t.Context(), false)
 
 	for name, change := range map[string]func(*peersync.Options){
-		"plain http":  func(o *peersync.Options) { o.Peers = []string{"b=http://127.0.0.1:1"} },
+		"plain http":                  func(o *peersync.Options) { o.Peers = []string{"b=http://127.0.0.1:1"} },
+		"plaintext with TLS settings": func(o *peersync.Options) { o.AllowPlaintext = true },
+		"TLS URL with plaintext opt-in": func(o *peersync.Options) {
+			o.AllowPlaintext = true
+			o.ServerTLS, o.ClientTLS = nil, nil
+		},
 		"no tls":      func(o *peersync.Options) { o.ServerTLS = nil },
 		"short token": func(o *peersync.Options) { o.Token = "short" },
 		"no peer":     func(o *peersync.Options) { o.Peers = []string{"a=https://127.0.0.1:1"} },

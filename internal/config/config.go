@@ -79,6 +79,7 @@ type Options struct {
 	// Peer cache sync. Off unless PeerSync is set; see internal/peersync.
 	PeerSync                     bool
 	PeerListenAddr               string
+	PeerSyncAllowPlaintext       bool
 	PeerSyncSelf                 string
 	PeerSyncPeers                []string
 	PeerTLSCertFile              string
@@ -178,9 +179,10 @@ func Parse() Options {
 	// Peer sync. Off unless asked for: it opens a listener that hands out
 	// decrypted objects to callers with the shared token and peer name.
 	kingpin.Flag("peer-sync", "keep the caches of two proxy pods in step: invalidations, and copies of cached objects and listings (env - PEER_SYNC)").Envar("PEER_SYNC").Default("false").BoolVar(&opts.PeerSync)
-	kingpin.Flag("peer-listen-addr", "address:port of the TLS gRPC peer listener (env - PEER_LISTEN_ADDR)").Envar("PEER_LISTEN_ADDR").Default(":8101").StringVar(&opts.PeerListenAddr)
+	kingpin.Flag("peer-listen-addr", "address:port of the gRPC peer listener (env - PEER_LISTEN_ADDR)").Envar("PEER_LISTEN_ADDR").Default(":8101").StringVar(&opts.PeerListenAddr)
 	kingpin.Flag("peer-sync-self", "this pod's name; a peer URL whose host starts with it is skipped (env - PEER_SYNC_SELF, default the hostname)").Envar("PEER_SYNC_SELF").Default(hostname()).StringVar(&opts.PeerSyncSelf)
-	kingpin.Flag("peer-sync-peers", "https base URLs of the peer listeners, this pod's own may be among them (env - PEER_SYNC_PEERS, comma-separated)").Envar("PEER_SYNC_PEERS").StringsVar(&opts.PeerSyncPeers)
+	kingpin.Flag("peer-sync-peers", "base URLs of the peer listeners (https by default), this pod's own may be among them (env - PEER_SYNC_PEERS, comma-separated)").Envar("PEER_SYNC_PEERS").StringsVar(&opts.PeerSyncPeers)
+	kingpin.Flag("peer-sync-allow-plaintext", "use gRPC without application TLS on an independently secured network (env - PEER_SYNC_ALLOW_PLAINTEXT)").Envar("PEER_SYNC_ALLOW_PLAINTEXT").Default("false").BoolVar(&opts.PeerSyncAllowPlaintext)
 	kingpin.Flag("peer-tls-cert-file", "server certificate this pod presents to peers (env - PEER_TLS_CERT_FILE)").Envar("PEER_TLS_CERT_FILE").StringVar(&opts.PeerTLSCertFile)
 	kingpin.Flag("peer-tls-key-file", "key of --peer-tls-cert-file (env - PEER_TLS_KEY_FILE)").Envar("PEER_TLS_KEY_FILE").StringVar(&opts.PeerTLSKeyFile)
 	kingpin.Flag("peer-tls-ca-file", "CA that issued the peers' certificates (env - PEER_TLS_CA_FILE)").Envar("PEER_TLS_CA_FILE").StringVar(&opts.PeerTLSCAFile)
