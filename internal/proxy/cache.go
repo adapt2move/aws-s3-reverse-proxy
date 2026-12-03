@@ -164,7 +164,9 @@ func (h *Handler) serveCachedRead(w http.ResponseWriter, r *http.Request, proxyR
 		current, answered := h.stillCurrent(r, proxyReq, entry, st)
 		switch {
 		case current:
-			h.cfg.Cache.Refresh(entry)
+			if !h.cfg.Cache.Refresh(entry) {
+				return false
+			}
 			st.cacheResult = string(cache.Revalidated)
 		case !answered && entry.Unverifiable():
 			// Stale only because this process may have missed a peer's

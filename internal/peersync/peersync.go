@@ -351,9 +351,9 @@ func (s *Syncer) Start() {
 }
 
 // Close stops the sync. It first stops everything running, then delivers what
-// is still queued within ctx, and, if that was everything, tells the peer so:
-// a peer that was told can treat this pod's restart as a clean one.
-func (s *Syncer) Close(ctx context.Context) {
+// is still queued within ctx. It reports a clean handover only if the
+// caller drained all requests and no unresolved invalidations remain.
+func (s *Syncer) Close(ctx context.Context, drained bool) {
 	if s == nil || !s.closed.CompareAndSwap(false, true) {
 		return
 	}
@@ -374,7 +374,7 @@ func (s *Syncer) Close(ctx context.Context) {
 	s.mu.Unlock()
 	s.cancel()
 	s.wg.Wait()
-	if !s.peer.flush(ctx, !pendingDelayed) {
+	if !s.peer.flush(ctx, drained && !pendingDelayed) {
 		s.opts.Logf("peersync: could not hand everything over to %s before shutting down; it will revalidate", s.peer.name)
 	}
 }
@@ -459,8 +459,8 @@ func (s *Syncer) listingStored(key, scope string) {
 }
 
 // rememberLocked records the latest announcement for a key, keeping the
-// memory bounded: what the peer has applied is forgotten, and if that is not
-// enough, everything is, behind a floor.
+// memory bounded. The floor keeps copies already in flight from passing the
+// checks when their key's announcement has been compacted.
 func (s *Syncer) rememberLocked(key string, seq uint64) {
 	s.mem[key] = seq
 	limit := 4 * s.opts.QueueLimit
@@ -470,6 +470,7 @@ func (s *Syncer) rememberLocked(key string, seq uint64) {
 	acked := s.peer.acked.Load()
 	for k, v := range s.mem {
 		if v <= acked {
+			s.memFloor = max(s.memFloor, v)
 			delete(s.mem, k)
 		}
 	}

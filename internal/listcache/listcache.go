@@ -272,6 +272,10 @@ func (cp *Capture) commit(header http.Header, body []byte, storedAt time.Time) b
 		c.dropped.Add(1)
 		return false
 	}
+	if old := c.entries[cp.key]; cp.imported && old != nil && !storedAt.After(old.storedAt) {
+		c.dropped.Add(1)
+		return false
+	}
 	e := &entry{
 		key:      cp.key,
 		scope:    cp.scope,

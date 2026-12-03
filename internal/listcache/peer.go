@@ -92,7 +92,10 @@ func (cp *Capture) CommitImported(r Remembered) bool {
 		r.Age = 0
 	}
 	cp.origin = r.Origin
-	storedAt := cp.c.now().Add(-r.Age)
+	// The peer measured Age before the transfer finished. Use the start
+	// of the import as the reference so time in flight cannot make this
+	// answer look newer than a live answer stored meanwhile.
+	storedAt := cp.lastUsed.Add(-r.Age)
 	cp.lastUsed = storedAt
 	return cp.commit(r.Header, r.Body, storedAt)
 }

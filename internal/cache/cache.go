@@ -115,6 +115,8 @@ type Cache struct {
 	// cache is known to be current: an entry last confirmed earlier is
 	// reported Stale whatever its age. See ExpireAll.
 	unverifiedBefore atomic.Int64
+	// gapEpoch fences revalidations that crossed an ExpireAll call.
+	gapEpoch atomic.Uint64
 	// lenient says whether such an entry may still be served when the
 	// object store cannot be asked about it. See Entry.Unverifiable.
 	lenient atomic.Bool
@@ -217,6 +219,7 @@ type Entry struct {
 	// unverifiable marks a Stale entry that is young enough and only stale
 	// because of ExpireAll in its lenient form. See Unverifiable.
 	unverifiable bool
+	gapEpoch     uint64
 
 	body *filestore.Reader
 }
@@ -251,6 +254,7 @@ func (e *Entry) Close() error { return e.body.Close() }
 //
 // Close the entry.
 func (c *Cache) Get(key string) (*Entry, Result) {
+	gapEpoch := c.gapEpoch.Load()
 	if c.busy(key) {
 		return nil, Bypass
 	}
@@ -282,6 +286,7 @@ func (c *Cache) Get(key string) (*Entry, Result) {
 		Size:     meta.Size,
 		StoredAt: time.Unix(0, meta.StoredAt),
 		Age:      c.now().Sub(time.Unix(0, knownCurrent)),
+		gapEpoch: gapEpoch,
 		body:     reader,
 	}
 	if c.maxAge > 0 && entry.Age > c.maxAge {
@@ -298,7 +303,7 @@ func (c *Cache) Get(key string) (*Entry, Result) {
 
 // Refresh records that this entry was checked against the upstream just now
 // and found unchanged, so it is current again without having been fetched
-// again.
+// again. It reports false if a sync gap invalidated the check.
 //
 // It takes the entry rather than a key so that the record is tied to the
 // version it was about: a revalidation of the object a write is in the middle
@@ -309,17 +314,24 @@ func (c *Cache) Get(key string) (*Entry, Result) {
 // payload and its metadata are one file on disk and restamping it would mean
 // rewriting the object. The cache starts empty on every start anyway, so
 // nothing here has to outlive the process.
-func (c *Cache) Refresh(entry *Entry) {
-	if !c.tracksRevalidations() || entry == nil || entry.key == "" {
-		return
+func (c *Cache) Refresh(entry *Entry) bool {
+	if entry == nil || entry.key == "" {
+		return false
 	}
-	now := c.now().UnixNano()
 	c.revalMu.Lock()
 	defer c.revalMu.Unlock()
+	if entry.gapEpoch != c.gapEpoch.Load() {
+		return false
+	}
+	if !c.tracksRevalidations() {
+		return true
+	}
+	now := c.now().UnixNano()
 	if len(c.revalidated) >= maxRevalidationRecords {
 		c.pruneRevalidatedLocked(now)
 	}
 	c.revalidated[entry.key] = revalidation{storedAt: entry.StoredAt.UnixNano(), at: now}
+	return true
 }
 
 // maxRevalidationRecords bounds the table above. It holds one small entry per

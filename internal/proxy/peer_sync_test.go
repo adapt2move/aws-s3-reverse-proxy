@@ -346,14 +346,14 @@ func (p *pod) stop(clean bool) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
 	if clean {
-		p.sync.Close(ctx)
+		p.sync.Close(ctx, true)
 	} else {
 		// Crash: the peer is not told anything. Closing the syncer with an
 		// expired context delivers nothing.
 		expired, cancelExpired := context.WithCancel(context.Background())
 		cancelExpired()
 		p.server.Close()
-		p.sync.Close(expired)
+		p.sync.Close(expired, false)
 	}
 	p.server.Close()
 	p.h.Close()
@@ -581,6 +581,20 @@ func TestARestartIsAGapUnlessItWasClean(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestAnUndrainedPodDoesNotAnnounceACleanHandover(t *testing.T) {
+	c, a, b := newCluster(t, nil)
+	eventually(t, "a to be heard from", func() bool { return a.sync.Stats().Connected && b.sync.Stats().Connected })
+
+	// The peer is reachable and the handover has time to send its queue,
+	// but the public listener could still have a write in flight.
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	a.sync.Close(ctx, false)
+	a.stop(false)
+	c.start("a", nil)
+	eventually(t, "b to count a gap", func() bool { return b.sync.Stats().Gaps > 0 })
 }
 
 // A pod that starts copies what its peer holds.

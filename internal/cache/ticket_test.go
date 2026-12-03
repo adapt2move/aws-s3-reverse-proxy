@@ -131,3 +131,33 @@ func TestExpireAllMakesEverythingStale(t *testing.T) {
 	assert.Equal(t, "abc", strings.TrimSpace(string(body)))
 	_ = entry.Close()
 }
+
+func TestARevalidationStartedBeforeASyncGapCannotRefreshAnEntry(t *testing.T) {
+	clock := time.Unix(1_000_000, 0)
+	c := newTestCache(t, time.Second, func() time.Time { return clock })
+	w, err := c.Put("k", 3)
+	require.NoError(t, err)
+	commitBody(t, w, "abc")
+
+	clock = clock.Add(2 * time.Second)
+	old, result := c.Get("k")
+	require.NotNil(t, old)
+	defer old.Close()
+	require.Equal(t, Stale, result)
+
+	c.ExpireAll(false)
+	clock = clock.Add(time.Second)
+	assert.False(t, c.Refresh(old), "the HEAD was sent before the gap")
+
+	current, result := c.Get("k")
+	require.NotNil(t, current)
+	defer current.Close()
+	assert.Equal(t, Stale, result)
+	assert.False(t, current.Unverifiable())
+	assert.True(t, c.Refresh(current), "a HEAD sent after the gap can confirm the entry")
+
+	fresh, result := c.Get("k")
+	require.NotNil(t, fresh)
+	defer fresh.Close()
+	assert.Equal(t, Hit, result)
+}

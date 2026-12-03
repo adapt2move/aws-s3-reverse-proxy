@@ -79,8 +79,10 @@ func main() {
 	log.Infof("Draining in-flight requests, up to %s.", opts.ShutdownTimeout)
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), opts.ShutdownTimeout)
 	defer cancel()
+	drained := true
 	for _, server := range servers {
 		if err := server.Shutdown(shutdownCtx); err != nil {
+			drained = false
 			log.WithError(err).Warn("server did not shut down cleanly")
 		}
 	}
@@ -92,7 +94,7 @@ func main() {
 	// over too, and before the cache, which the sync still reads.
 	if peers != nil {
 		closing, cancelClose := context.WithTimeout(context.Background(), peerHandoverTimeout)
-		peers.Close(closing)
+		peers.Close(closing, drained)
 		cancelClose()
 	}
 	if objectCache != nil {

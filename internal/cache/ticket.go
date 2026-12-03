@@ -155,8 +155,11 @@ func (c *Cache) announce(key string) {
 // Responses still being written are thrown away, as on a purge: they may be
 // from either side of whatever was missed.
 func (c *Cache) ExpireAll(lenient bool) {
+	c.revalMu.Lock()
 	c.lenient.Store(lenient)
 	c.unverifiedBefore.Store(c.now().UnixNano())
+	c.gapEpoch.Add(1)
+	c.revalMu.Unlock()
 	c.mu.Lock()
 	for _, p := range c.pending {
 		p.poisoned = true
