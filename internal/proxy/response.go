@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/listcache"
+	"github.com/Kriechi/aws-s3-reverse-proxy/internal/listindex"
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/s3"
 )
 
@@ -187,6 +188,11 @@ func rewriteUpstreamResponse(resp *http.Response) error {
 	}
 	resp.Header.Del("Content-Encoding")
 
+	if st.indexCursor != nil && resp.StatusCode < 300 {
+		// Continued from a token the list index minted: trimmed to the
+		// continuation, before the token's position can reach the client.
+		body = listindex.ContinueFromCursor(body, *st.indexCursor, st.indexToken)
+	}
 	body = s3.StripKeyPrefix(body, st.identity.KeyPrefix)
 	if st.operation.Kind == s3.ListObjects {
 		// A listing is already authorized on its own prefix, so this only

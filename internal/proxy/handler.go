@@ -24,6 +24,7 @@ import (
 
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/cache"
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/listcache"
+	"github.com/Kriechi/aws-s3-reverse-proxy/internal/listindex"
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/observability"
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/policy"
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/s3"
@@ -164,6 +165,13 @@ type Config struct {
 	// it again. See listing_refresh.go.
 	ListFallbackRefreshDelay time.Duration
 
+	// ListIndex keeps a complete inventory of a few configured prefixes, to
+	// answer a listing the object store does not answer and the listing
+	// fallback has no remembered answer to. It needs ListFallback, whose
+	// write tracking it follows. Nil — the default — leaves it out. See
+	// listing_index.go.
+	ListIndex *listindex.Index
+
 	// UpstreamSSECKey, when set, is the customer key every object is stored
 	// under upstream (SSE-C). The proxy adds it to the object operations
 	// that take one — client requests and its own background requests alike
@@ -258,6 +266,9 @@ func New(cfg Config) (*Handler, error) {
 	if cfg.ListFallback != nil && cfg.ListFallbackTimeout <= 0 {
 		return nil, errors.New("proxy: a listing fallback needs a positive timeout")
 	}
+	if cfg.ListIndex != nil && cfg.ListFallback == nil {
+		return nil, errors.New("proxy: the list index needs the listing fallback")
+	}
 
 	transport := http.DefaultTransport.(*http.Transport).Clone()
 	transport.MaxIdleConns = 512
@@ -285,6 +296,9 @@ func New(cfg Config) (*Handler, error) {
 		if cfg.ListFallbackRefreshDelay > 0 {
 			h.listingRefresh = newListingRefresher(h, cfg.ListFallbackRefreshDelay)
 		}
+	}
+	if cfg.ListIndex != nil {
+		cfg.ListIndex.Start(h.fetchIndexPage)
 	}
 	h.proxy = &httputil.ReverseProxy{
 		// The request handed to ServeHTTP already carries the absolute
@@ -320,6 +334,7 @@ func (h *Handler) Close() {
 	h.repairs.close()
 	h.listingRefresh.close()
 	h.listingWork.close()
+	h.cfg.ListIndex.Close()
 }
 
 // ListFallback is the listing fallback this handler was configured with, or
@@ -508,6 +523,9 @@ func (h *Handler) prepare(w http.ResponseWriter, r *http.Request, entry *observa
 		if errors.Is(err, s3.ErrUnsupportedOperation) {
 			status, code = http.StatusForbidden, "AccessDenied"
 		}
+		if errors.Is(err, listindex.ErrBadToken) {
+			code = "InvalidArgument"
+		}
 		h.reject(w, entry, status, code, err)
 		return nil, nil, err
 	}
@@ -652,6 +670,12 @@ type requestState struct {
 	// goroutine of its own, hence the atomic.
 	bodyTracked bool
 	bodySent    atomic.Bool
+
+	// indexCursor is the position a continuation token the list index
+	// minted names, and indexToken that token; nil and empty for any other
+	// listing. See openIndexCursor.
+	indexCursor *listindex.Cursor
+	indexToken  string
 }
 
 type requestStateKey struct{}

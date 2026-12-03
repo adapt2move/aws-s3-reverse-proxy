@@ -296,3 +296,53 @@ func TestAnEntryCostsWhatItHolds(t *testing.T) {
 	require.True(t, c.Begin("k", "bucket/t/", origin).Commit(xmlHeader, body))
 	assert.GreaterOrEqual(t, c.Stats().Bytes, int64(4096+len(origin)))
 }
+
+// observed records what a WriteObserver is told.
+type observed struct {
+	mu     sync.Mutex
+	events []string
+}
+
+func (o *observed) add(event string, keys []string) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	for _, k := range keys {
+		o.events = append(o.events, event+" "+k)
+	}
+	if keys == nil {
+		o.events = append(o.events, event)
+	}
+}
+
+func (o *observed) Claimed(keys []string)  { o.add("claimed", keys) }
+func (o *observed) Released(keys []string) { o.add("released", keys) }
+func (o *observed) Purged()                { o.add("purged", nil) }
+
+func (o *observed) list() []string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]string(nil), o.events...)
+}
+
+func TestAnObserverFollowsEveryWrite(t *testing.T) {
+	o := &observed{}
+	c := New(Options{MaxBytes: 1 << 20, MaxAge: time.Hour, UnresolvedHold: 20 * time.Millisecond, Observer: o})
+
+	c.BeginWrite("b/refused").End(Refused)
+	c.BeginWrite("b/answered").End(Answered)
+	c.Invalidate("b/elsewhere")
+	c.BeginWrite("b/unresolved").End(Unresolved)
+	assert.Equal(t, []string{
+		"claimed b/refused", "released b/refused",
+		"claimed b/answered", "released b/answered",
+		"claimed b/elsewhere", "released b/elsewhere",
+		"claimed b/unresolved",
+	}, o.list(), "an unresolved write stays claimed")
+	assert.Eventually(t, func() bool {
+		events := o.list()
+		return events[len(events)-1] == "released b/unresolved"
+	}, time.Second, 5*time.Millisecond, "until the hold is over")
+
+	require.NoError(t, c.Purge())
+	assert.Equal(t, "purged", o.list()[len(o.list())-1])
+}

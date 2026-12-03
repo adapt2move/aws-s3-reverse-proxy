@@ -6,8 +6,10 @@ package proxy
 // configured is what happens when the object store does not answer it: within
 // ListFallbackTimeout, or with anything but a server error. Then the last
 // answer it gave to the same listing is served instead, if there is one young
-// enough — and if there is none, the request goes on exactly as it would have
-// without the fallback, waiting as long as the object store takes.
+// enough, or else a page of the list index when one covers the listing (see
+// listing_index.go) — and if there is neither, the request goes on exactly as
+// it would have without the fallback, waiting as long as the object store
+// takes.
 //
 // The rules of the object cache hold here too, and two of them are what make
 // a remembered listing safe to serve at all:
@@ -76,7 +78,7 @@ func (h *Handler) forwardListing(req *http.Request, st *requestState) (*http.Res
 	remembered := h.cfg.ListFallback.Get(key)
 	capture := h.cfg.ListFallback.Begin(key, scope, req.URL.String())
 
-	if remembered == nil {
+	if remembered == nil && !h.indexCovers(req, st) {
 		// With nothing to fall back on, there is nothing to gain from giving
 		// up early: the request waits for the object store like any other.
 		answer := h.fetchListing(req, st.maxRewriteSize)
@@ -92,6 +94,17 @@ func (h *Handler) forwardListing(req *http.Request, st *requestState) (*http.Res
 	timer := time.NewTimer(h.cfg.ListFallbackTimeout)
 	defer timer.Stop()
 
+	// passOn hands the object store's own answer to the client. It was
+	// fetched on the background context, which does not carry the request
+	// state; the rewrite reads it from the response's request, so it gets
+	// the one the client sent.
+	passOn := func(answer listingAnswer) (*http.Response, error) {
+		if answer.resp != nil {
+			answer.resp.Request = req
+		}
+		return answer.resp, answer.err
+	}
+
 	select {
 	case answer := <-answers:
 		cancel()
@@ -99,50 +112,72 @@ func (h *Handler) forwardListing(req *http.Request, st *requestState) (*http.Res
 		// A listing too large to rewrite is not an outage: the object store
 		// did answer that one.
 		if !answer.failed() || errors.Is(answer.err, errListingTooLarge) {
-			// The answer was fetched on the background context, which does
-			// not carry the request state; the rewrite reads it from the
-			// response's request, so hand back the one the client sent.
-			if answer.resp != nil {
-				answer.resp.Request = req
-			}
-			return answer.resp, answer.err
+			return passOn(answer)
 		}
-		logger := h.objectLog(st)
 		reason := "failed"
-		if answer.err != nil {
-			logger = logger.WithError(answer.err)
-		} else {
+		if answer.err == nil {
 			reason = fmt.Sprintf("answered %d", answer.resp.StatusCode)
 		}
-		logger.Warnf("the object store %s a listing; serving the one it gave %s ago",
-			reason, remembered.Age.Truncate(time.Second))
+		served, from := h.listingFromMemory(req, st, remembered)
+		if served == nil {
+			// The index covers the listing but would not answer this page.
+			h.objectLog(st).WithError(from).Debugf("the object store %s a listing, and the list index does not answer it", reason)
+			return passOn(answer)
+		}
+		logger := h.objectLog(st)
+		if answer.err != nil {
+			logger = logger.WithError(answer.err)
+		}
+		logger.Warnf("the object store %s a listing; serving %s", reason, describeServed(served))
+		return served, nil
 	case <-req.Context().Done():
 		// A client that went away is not an outage. The object store may
 		// still be about to answer, and that answer is worth keeping.
 		h.finishInBackground(capture, answers, cancel)
 		return nil, req.Context().Err()
 	case <-timer.C:
+		served, from := h.listingFromMemory(req, st, remembered)
+		if served == nil {
+			// Nothing to serve after all: wait for the object store, as a
+			// listing without a fallback does.
+			h.objectLog(st).WithError(from).Debugf("the object store did not answer a listing within %s, and the list index does not answer it",
+				h.cfg.ListFallbackTimeout)
+			select {
+			case answer := <-answers:
+				cancel()
+				answer.settle(capture)
+				return passOn(answer)
+			case <-req.Context().Done():
+				h.finishInBackground(capture, answers, cancel)
+				return nil, req.Context().Err()
+			}
+		}
 		h.finishInBackground(capture, answers, cancel)
-		h.objectLog(st).Warnf("the object store did not answer a listing within %s; serving the one it gave %s ago",
-			h.cfg.ListFallbackTimeout, remembered.Age.Truncate(time.Second))
+		h.objectLog(st).Warnf("the object store did not answer a listing within %s; serving %s",
+			h.cfg.ListFallbackTimeout, describeServed(served))
+		return served, nil
 	}
+}
 
-	st.cacheResult = listingFallback
-	header := remembered.Header
-	// How old the answer is, in the standard header for it. Date is left to
-	// the server, so it says when this response was sent.
-	header.Set("Age", strconv.FormatInt(int64(remembered.Age/time.Second), 10))
-	return &http.Response{
-		Status:        "200 OK",
-		StatusCode:    http.StatusOK,
-		Proto:         "HTTP/1.1",
-		ProtoMajor:    1,
-		ProtoMinor:    1,
-		Header:        header,
-		Body:          io.NopCloser(bytes.NewReader(remembered.Body)),
-		ContentLength: int64(len(remembered.Body)),
-		Request:       req,
-	}, nil
+// listingFromMemory is what this proxy can answer a listing with when the
+// object store does not: the object store's last answer to the same listing,
+// or else a page of the list index. It returns nil, and the reason the index
+// gave, when there is neither.
+func (h *Handler) listingFromMemory(req *http.Request, st *requestState, remembered *listcache.Listing) (*http.Response, error) {
+	if remembered != nil {
+		st.cacheResult = listingFallback
+		return servedListing(req, remembered.Header, remembered.Body, remembered.Age), nil
+	}
+	return h.answerFromIndex(req, st)
+}
+
+// describeServed says, for the log, what a listing was answered with.
+func describeServed(resp *http.Response) string {
+	what := "the one it gave"
+	if st := requestStateFrom(resp.Request.Context()); st != nil && st.cacheResult == listingIndexed {
+		what = "a page of the list index taken"
+	}
+	return fmt.Sprintf("%s %ss ago", what, resp.Header.Get("Age"))
 }
 
 // finishInBackground lets a listing the client stopped waiting for run to the
@@ -234,7 +269,13 @@ func (h *Handler) fetchListing(req *http.Request, limit int64) listingAnswer {
 func listingKeyFor(u *url.URL, st *requestState) string {
 	query := u.Query()
 	query.Del("x-id")
-	return st.operation.Bucket + "?" + query.Encode()
+	key := st.operation.Bucket + "?" + query.Encode()
+	if st.indexCursor != nil {
+		// Continued from an index token, the answer is trimmed differently
+		// from a listing that asked for the same start-after itself.
+		key += "#cursor=" + strconv.FormatBool(st.indexCursor.Prefix)
+	}
+	return key
 }
 
 // listingScopeFor is the prefix every upstream object key a listing
