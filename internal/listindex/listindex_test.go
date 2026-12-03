@@ -281,6 +281,27 @@ func TestACrawlTheObjectStoreRefusesDropsTheInventory(t *testing.T) {
 	assert.False(t, x.Covers("bucket", "acme/"), "a refusal does: the object store no longer agrees with it")
 }
 
+func TestARefusedScopeCannotUseAnOverlappingInventory(t *testing.T) {
+	ctx := context.Background()
+	parent := Scope{Bucket: "bucket", Prefix: "acme/"}
+	child := Scope{Bucket: "bucket", Prefix: "acme/data/"}
+	s := newStore(tree...)
+	x, _ := newIndex(t, s, func(o *Options) { o.Scopes = []Scope{parent, child} })
+	require.NoError(t, x.Crawl(ctx))
+
+	s.pages, s.failPage, s.failStatus = 0, 1, http.StatusForbidden
+	require.ErrorIs(t, x.crawlScope(ctx, child), errDefinitive)
+	assert.False(t, x.Covers("bucket", "acme/data/2026/"))
+	assert.False(t, x.Covers("bucket", "acme/"))
+	assert.True(t, x.Covers("bucket", "acme/new/"))
+
+	s.failPage = 0
+	require.NoError(t, x.crawlScope(ctx, parent))
+	assert.False(t, x.Covers("bucket", "acme/data/2026/"))
+	require.NoError(t, x.crawlScope(ctx, child))
+	assert.True(t, x.Covers("bucket", "acme/data/2026/"))
+}
+
 func TestAMalformedCrawlIsNotPublished(t *testing.T) {
 	cases := map[string]func(int, string) string{
 		"out of order": func(page int, body string) string {
@@ -389,6 +410,18 @@ func TestStartAfterAndMaxKeys(t *testing.T) {
 	p, err = ask(t, x, "list-type=2&prefix=acme/&max-keys=5000", nil, "")
 	require.NoError(t, err)
 	assert.Len(t, p.Keys, 7, "more than a page holds is capped, not refused")
+}
+
+func TestStartAfterSkipsCommonPrefixesBeforeTheRequestedPosition(t *testing.T) {
+	x, _ := newIndex(t, newStore("acme/a/1", "acme/a/3", "acme/b"))
+	require.NoError(t, x.Crawl(context.Background()))
+
+	p, err := ask(t, x, "list-type=2&prefix=acme/&delimiter=/&start-after=acme/a/2&max-keys=1", nil, "")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"acme/b"}, p.Keys)
+	assert.Empty(t, p.Prefixes)
+	assert.Equal(t, 1, p.KeyCount)
+	assert.False(t, p.IsTruncated)
 }
 
 func TestUnsupportedListingsAreNotAnswered(t *testing.T) {

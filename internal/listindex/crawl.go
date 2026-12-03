@@ -78,7 +78,10 @@ func (x *Index) crawlScope(ctx context.Context, s Scope) error {
 		x.crawlFailures.Add(1)
 		if errors.Is(err, errDefinitive) {
 			x.mu.Lock()
-			delete(x.gens, s)
+			if x.epoch == epoch && x.crawling[s] == startSeq {
+				delete(x.gens, s)
+				x.refused[s] = true
+			}
 			x.mu.Unlock()
 		}
 		return err
@@ -87,11 +90,12 @@ func (x *Index) crawlScope(ctx context.Context, s Scope) error {
 
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	if x.epoch != epoch {
-		// Purged while the crawl ran: what it found is from before.
+	if x.epoch != epoch || x.crawling[s] != startSeq {
+		// A purge or a newer crawl superseded this crawl.
 		return nil
 	}
 	x.gens[s] = g
+	delete(x.refused, s)
 	return nil
 }
 

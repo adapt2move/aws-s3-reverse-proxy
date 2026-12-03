@@ -136,8 +136,11 @@ func (x *Index) Answer(q Query) (*Answer, error) {
 		if q.Delimiter != "" {
 			if j := strings.Index(key[len(q.Prefix):], q.Delimiter); j >= 0 {
 				cp := key[:len(q.Prefix)+j+len(q.Delimiter)]
-				prefixes = append(prefixes, cp)
 				i = endOf(entries, cp)
+				if cp <= after {
+					continue
+				}
+				prefixes = append(prefixes, cp)
 				lastPrefix = true
 				continue
 			}

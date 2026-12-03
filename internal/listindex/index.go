@@ -138,6 +138,9 @@ type Index struct {
 	// seq orders write ends against crawl starts. It only grows.
 	seq  uint64
 	gens map[Scope]*generation
+	// refused scopes remain unavailable through overlapping inventories until
+	// the object store lets us complete a crawl of the refused scope.
+	refused map[Scope]bool
 	// dirty are the written keys, spelled bucket/key, under some scope.
 	dirty map[string]*mark
 	// horizon is, per scope, the latest end of the writes folded away when
@@ -232,6 +235,7 @@ func New(opts Options) (*Index, error) {
 		logf:        opts.Logf,
 		cursors:     newCursorCodec(opts.CursorSecret),
 		gens:        make(map[Scope]*generation),
+		refused:     make(map[Scope]bool),
 		dirty:       make(map[string]*mark),
 		horizon:     make(map[Scope]uint64),
 		crawling:    make(map[Scope]uint64),
@@ -286,6 +290,11 @@ func (x *Index) Covers(bucket, prefix string) bool {
 // generationForLocked finds the youngest usable generation whose scope
 // contains the prefix — the most specific one when scopes nest.
 func (x *Index) generationForLocked(bucket, prefix string) (*generation, bool) {
+	for s := range x.refused {
+		if s.Bucket == bucket && (strings.HasPrefix(prefix, s.Prefix) || strings.HasPrefix(s.Prefix, prefix)) {
+			return nil, false
+		}
+	}
 	var best *generation
 	for _, s := range x.scopes {
 		if s.Bucket != bucket || !strings.HasPrefix(prefix, s.Prefix) {

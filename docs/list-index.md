@@ -98,6 +98,8 @@ key, ETag and timestamp per object, around 200 MiB.
     (`4xx` other than `408`/`429`) drops the previous inventory at once: the
     bucket is gone or no longer reachable with these credentials, and the
     inventory describes a state the object store no longer agrees with.
+    Index listings overlapping that scope stay unavailable until a crawl of
+    the refused scope succeeds, even when a wider inventory still exists.
   * **A write through this proxy makes the pages that cover it dirty.** Every
     write the listing fallback tracks — `PutObject`, `CopyObject`,
     `DeleteObject`, every key of a `DeleteObjects`, `CompleteMultipartUpload`,
