@@ -677,3 +677,24 @@ func blocks(n int64) int64 {
 	}
 	return (n + blockSize - 1) / blockSize * blockSize
 }
+
+// KeyInfo names one entry and the length of its payload.
+type KeyInfo struct {
+	Key  string
+	Size int64
+}
+
+// Keys lists up to limit entries, most recently used first. It is a snapshot:
+// any of them may be gone by the time the caller asks for it.
+func (s *Store) Keys(limit int) []KeyInfo {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if limit <= 0 || limit > len(s.index) {
+		limit = len(s.index)
+	}
+	out := make([]KeyInfo, 0, limit)
+	for e := s.lru.next; e != &s.lru && len(out) < limit; e = e.next {
+		out = append(out, KeyInfo{Key: e.key, Size: e.size})
+	}
+	return out
+}

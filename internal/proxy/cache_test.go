@@ -457,6 +457,41 @@ func TestAnExpiredEntryIsRevalidatedRatherThanRefetched(t *testing.T) {
 	assert.Equal(t, 2, upstream.count())
 }
 
+func TestAHeadOvertakenByASyncGapDoesNotServeTheOldBody(t *testing.T) {
+	h, upstream, objectCache, advance := expiringProxy(t, time.Minute)
+	const target = "/bucket/datasets/a.csv"
+	servesObject(upstream, "old contents", nil)
+	initial := getObject(t, h, tenantA, "rw", target, nil)
+	require.Equal(t, "old contents", readBody(t, initial))
+	advance(2 * time.Minute)
+
+	arrived, release := make(chan struct{}), make(chan struct{})
+	upstream.mu.Lock()
+	upstream.respond = func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			close(arrived)
+			<-release
+			w.Header().Set("Etag", `"upstream-etag"`)
+			w.WriteHeader(http.StatusOK)
+			return
+		}
+		w.Header().Set("Etag", `"new"`)
+		_, _ = w.Write([]byte("new contents"))
+	}
+	upstream.mu.Unlock()
+
+	done := make(chan *http.Response, 1)
+	go func() { done <- getObject(t, h, tenantA, "rw", target, nil) }()
+	<-arrived
+	advance(time.Second)
+	objectCache.ExpireAll(false)
+	close(release)
+
+	got := <-done
+	assert.Equal(t, "new contents", readBody(t, got))
+	assert.Equal(t, "STALE", got.Header.Get("X-Cache"))
+}
+
 func TestAChangedObjectIsFetchedAgain(t *testing.T) {
 	h, upstream, _, advance := expiringProxy(t, time.Minute)
 	servesObject(upstream, "old contents", nil)

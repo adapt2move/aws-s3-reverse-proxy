@@ -25,6 +25,7 @@ import (
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/listcache"
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/listindex"
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/observability"
+	"github.com/Kriechi/aws-s3-reverse-proxy/internal/peersync"
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/policy"
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/proxy"
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/sigv4"
@@ -45,7 +46,12 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	peers, err := buildPeerSync(opts, handler, objectCache)
+	if err != nil {
+		log.Fatal(err)
+	}
 	logStartup(opts, handler, store)
+	logPeerSyncStartup(opts)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -58,7 +64,16 @@ func main() {
 	var ready atomic.Bool
 	ready.Store(true)
 
-	servers := listeners(opts, handler, objectCache, handler.ListFallback(), &ready)
+	servers := listeners(opts, handler, objectCache, handler.ListFallback(), peers, &ready)
+	var stopPeerServer func()
+	if peers != nil {
+		peerServer, err := servePeers(opts, peers)
+		if err != nil {
+			log.WithError(err).Fatal("could not start peer listener")
+		}
+		stopPeerServer = peerServer.Stop
+		peers.Start()
+	}
 
 	<-ctx.Done()
 	stop() // a second signal terminates immediately instead of hanging
@@ -70,8 +85,10 @@ func main() {
 	log.Infof("Draining in-flight requests, up to %s.", opts.ShutdownTimeout)
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), opts.ShutdownTimeout)
 	defer cancel()
+	drained := true
 	for _, server := range servers {
 		if err := server.Shutdown(shutdownCtx); err != nil {
+			drained = false
 			log.WithError(err).Warn("server did not shut down cleanly")
 		}
 	}
@@ -79,6 +96,14 @@ func main() {
 	// may still be invalidating cache entries, so they stop — and abandon
 	// what they started — before the cache does.
 	handler.Close()
+	// After the handler, so that the repairs' last invalidations are handed
+	// over too, and before the cache, which the sync still reads.
+	if peers != nil {
+		closing, cancelClose := context.WithTimeout(context.Background(), peerHandoverTimeout)
+		peers.Close(closing, drained)
+		cancelClose()
+		stopPeerServer()
+	}
 	if objectCache != nil {
 		// After the listeners, so that nothing is still being written into
 		// the cache when it stops. What it holds stays on disk until the
@@ -145,6 +170,14 @@ func buildProxy(opts config.Options) (*proxy.Handler, *policy.Store, *cache.Cach
 		}
 	}
 
+	// The handler tells the sync about writes, and the sync hands the
+	// handler the listings a peer's write dropped; one of them has to exist
+	// first, so the handler gets a forwarder that the sync is put behind.
+	var peerSync *peerForwarder
+	if opts.PeerSync {
+		peerSync = &peerForwarder{}
+	}
+
 	handler, err := proxy.New(proxy.Config{
 		Debug:                 opts.Debug,
 		ReadOnly:              opts.ReadOnly,
@@ -173,6 +206,7 @@ func buildProxy(opts config.Options) (*proxy.Handler, *policy.Store, *cache.Cach
 		ListIndex:                index,
 		UpstreamSSECKey:          opts.UpstreamSSECKey,
 		RepairPlaintext:          opts.UpstreamSSECRepair,
+		Peers:                    peerSyncOrNil(peerSync),
 	})
 	if err != nil {
 		if objectCache != nil {
@@ -316,7 +350,7 @@ func buildListIndex(opts config.Options) (*listindex.Index, error) {
 // API: on that one, a path like /healthz is indistinguishable from a bucket
 // named "healthz". They may share one with each other, which is what the
 // address-keyed mux below allows.
-func listeners(opts config.Options, handler http.Handler, objectCache *cache.Cache, listings *listcache.Cache, ready *atomic.Bool) []*http.Server {
+func listeners(opts config.Options, handler http.Handler, objectCache *cache.Cache, listings *listcache.Cache, peers *peersync.Syncer, ready *atomic.Bool) []*http.Server {
 	var servers []*http.Server
 
 	if addr := opts.PprofListenAddr; isListenAddr(addr) {
@@ -351,6 +385,17 @@ func listeners(opts config.Options, handler http.Handler, objectCache *cache.Cac
 		}
 		if listings != nil {
 			purge = append(purge, cache.PurgeTarget{What: "listings", Size: listings.Size, Purge: listings.Purge})
+		}
+		if peers != nil && len(purge) > 0 {
+			// A purge is for a change nobody can name the keys of, and the
+			// peer's cache holds the same objects: it is purged too.
+			last := &purge[len(purge)-1]
+			emptyIt := last.Purge
+			last.Purge = func() error {
+				err := emptyIt()
+				peers.Purged()
+				return err
+			}
 		}
 		if len(purge) > 0 {
 			adminMux(addr).Handle("/cache/purge", cache.PurgeHandler(opts.CachePurgeToken, purge...))

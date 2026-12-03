@@ -48,6 +48,7 @@ func (c *Cache) BeginMutation(keys ...string) *Mutation {
 		}
 		p.mutating++
 		p.poisoned = true
+		p.gen++
 	}
 	c.mu.Unlock()
 	for _, key := range keys {
@@ -108,6 +109,10 @@ func (m *Mutation) Store(header http.Header) {
 		m.stored = true
 	}
 }
+
+// Stored reports whether the upload's own body was committed as the entry for
+// its key. Nil-safe.
+func (m *Mutation) Stored() bool { return m != nil && m.stored }
 
 // End releases the keys. Calling it again does nothing, so a caller can end a
 // mutation as early as it knows the outcome and still defer End as a

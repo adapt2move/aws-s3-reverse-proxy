@@ -54,6 +54,24 @@ func TestARememberedListingIsServed(t *testing.T) {
 	assert.Nil(t, c.Get("bucket?prefix=t/other/"))
 }
 
+func TestAnOlderPeerListingCannotReplaceANewerLiveAnswer(t *testing.T) {
+	c, clk := newTestCache(t)
+	const key, scope = "bucket?prefix=t/data/", "bucket/t/data/"
+	capture, ok := c.BeginImport(key, scope)
+	require.True(t, ok)
+
+	clk.advance(time.Minute)
+	remember(t, c, key, scope, "<new/>")
+	clk.advance(time.Minute)
+	assert.False(t, capture.CommitImported(Remembered{
+		Scope: scope, Header: xmlHeader, Body: []byte("<old/>"), Age: time.Second,
+	}))
+	got := c.Get(key)
+	require.NotNil(t, got)
+	assert.Equal(t, "<new/>", string(got.Body))
+	assert.Equal(t, time.Minute, got.Age)
+}
+
 func TestNothingOlderThanMaxAgeIsServed(t *testing.T) {
 	c, clk := newTestCache(t)
 	remember(t, c, "k", "bucket/t/", "<a/>")

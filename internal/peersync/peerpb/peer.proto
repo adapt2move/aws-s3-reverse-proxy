@@ -1,0 +1,72 @@
+syntax = "proto3";
+
+package s3proxy.peer.v1;
+
+option go_package = "github.com/Kriechi/aws-s3-reverse-proxy/internal/peersync/peerpb";
+
+service CacheSync {
+  rpc Deliver(Batch) returns (BatchReply);
+  rpc GetObject(CopyRequest) returns (stream CopyPart);
+  rpc GetListing(CopyRequest) returns (stream CopyPart);
+  rpc GetIndex(IndexRequest) returns (stream IndexPage);
+}
+
+message Event {
+  uint64 seq = 1;
+  string op = 2;
+  bytes key = 3;
+  bytes scope = 4;
+}
+
+message Batch {
+  repeated Event events = 1;
+  bool lost = 2;
+  int64 lost_ago_ms = 3;
+  bool final = 4;
+}
+
+message BatchReply {
+  uint64 applied = 1;
+}
+
+message CopyRequest {
+  bytes key = 1;
+}
+
+message HeaderValues {
+  repeated bytes values = 1;
+}
+
+message CopyMetadata {
+  map<string, HeaderValues> header = 1;
+  int64 size = 2;
+  int64 age_ns = 3;
+  uint64 applied = 4;
+  bytes scope = 5;
+  bytes origin = 6;
+}
+
+message CopyPart {
+  oneof part {
+    CopyMetadata metadata = 1;
+    bytes data = 2;
+  }
+}
+
+message IndexRequest {
+  uint32 limit = 1;
+}
+
+message IndexObject {
+  bytes key = 1;
+}
+
+message IndexListing {
+  bytes key = 1;
+  bytes scope = 2;
+}
+
+message IndexPage {
+  repeated IndexObject objects = 1;
+  repeated IndexListing listings = 2;
+}

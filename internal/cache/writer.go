@@ -32,6 +32,17 @@ type Writer struct {
 	// exempt marks the writer that belongs to the mutation itself, which is
 	// the one write the mutation's poison is not aimed at.
 	exempt bool
+
+	// ticket, when set, was taken before the request whose response this is
+	// was sent. Any invalidation of the key since makes the response
+	// superseded, however long ago this writer was started. See Watch.
+	ticket *Ticket
+
+	// imported marks a response copied from a peer: it is committed with
+	// the age it had there, and nobody is told about it, so it is never
+	// echoed back. storedAt is that age, as a moment on this clock.
+	imported bool
+	storedAt int64
 }
 
 func (w *Writer) Write(p []byte) (int, error) {
@@ -83,10 +94,14 @@ func (w *Writer) Commit(header http.Header) error {
 		return nil
 	}
 
+	storedAt := w.c.now().UnixNano()
+	if w.imported {
+		storedAt = w.storedAt
+	}
 	meta, err := json.Marshal(storedMeta{
 		Header:   canonical(header),
 		Size:     w.written,
-		StoredAt: w.c.now().UnixNano(),
+		StoredAt: storedAt,
 	})
 	if err != nil {
 		w.w.Abort()
@@ -106,6 +121,11 @@ func (w *Writer) Commit(header http.Header) error {
 		return err
 	}
 	w.c.stored.Add(1)
+	if !w.exempt && !w.imported {
+		// An upload's own body is announced by whoever ends the mutation,
+		// once its key is released: see Mutation.Stored.
+		w.c.announce(w.key)
+	}
 	return nil
 }
 
@@ -160,7 +180,7 @@ func (w *Writer) superseded() bool {
 	if w.exempt {
 		return p.contested
 	}
-	return p.poisoned
+	return p.poisoned || (w.ticket != nil && p.gen != w.ticket.gen)
 }
 
 func (w *Writer) finish() {
