@@ -294,9 +294,6 @@ func New(cfg Config) (*Handler, error) {
 			h.listingRefresh = newListingRefresher(h, cfg.ListFallbackRefreshDelay)
 		}
 	}
-	if cfg.ListIndex != nil {
-		cfg.ListIndex.Start(h.fetchIndexPage)
-	}
 	h.proxy = &httputil.ReverseProxy{
 		// The request handed to ServeHTTP already carries the absolute
 		// upstream URL, so there is nothing left to direct.
@@ -331,7 +328,6 @@ func (h *Handler) Close() {
 	h.repairs.close()
 	h.listingRefresh.close()
 	h.listingWork.close()
-	h.cfg.ListIndex.Close()
 }
 
 // ListFallback is the listing fallback this handler was configured with, or

@@ -1,7 +1,6 @@
 package proxy
 
 import (
-	"context"
 	"encoding/xml"
 	"fmt"
 	"net/http"
@@ -158,13 +157,12 @@ var indexedTree = []string{
 // newIndexedProxy is the deployment with the listing fallback and the list
 // index on tenant A's prefix, over a store that lists for real. The index
 // does not crawl on its own; crawl does that.
-func newIndexedProxy(t *testing.T, timeout time.Duration, tweaks ...func(*Config)) (*Handler, *fakeUpstream, *bucketStore, *listindex.Index) {
+func newIndexedProxy(t *testing.T, timeout time.Duration, tweaks ...func(*Config)) (*Handler, *fakeUpstream, *bucketStore, *fixtureIndex) {
 	t.Helper()
 	index, err := listindex.New(listindex.Options{
 		Scopes:       []listindex.Scope{{Bucket: "bucket", Prefix: tenantA + "/"}},
 		MaxBytes:     1 << 20,
 		MaxAge:       time.Hour,
-		ScanTimeout:  10 * time.Second,
 		CursorSecret: testPepper,
 	})
 	require.NoError(t, err)
@@ -178,12 +176,7 @@ func newIndexedProxy(t *testing.T, timeout time.Duration, tweaks ...func(*Config
 	upstream.mu.Lock()
 	upstream.respond = store.serve
 	upstream.mu.Unlock()
-	return h, upstream, store, index
-}
-
-func crawl(t *testing.T, index *listindex.Index) {
-	t.Helper()
-	require.NoError(t, index.Crawl(context.Background()))
+	return h, upstream, store, &fixtureIndex{index, h}
 }
 
 type listedPage struct {
@@ -226,7 +219,7 @@ func TestTheListIndexIsOffUnlessConfigured(t *testing.T) {
 	_, err := New(func() Config {
 		cfg := testConfig(t, upstream.server.URL)
 		cfg.ListIndex, _ = listindex.New(listindex.Options{
-			Scopes: []listindex.Scope{{Bucket: "bucket"}}, MaxBytes: 1, MaxAge: time.Hour, ScanTimeout: time.Second, CursorSecret: testPepper,
+			Scopes: []listindex.Scope{{Bucket: "bucket"}}, MaxBytes: 1, MaxAge: time.Hour, CursorSecret: testPepper,
 		})
 		return cfg
 	}())
@@ -433,7 +426,7 @@ func TestConfirmedPutAndDeleteUpdateTheIndexWithoutACrawl(t *testing.T) {
 	assert.Equal(t, []string{"datasets/2027/b.csv", "datasets/2027/c.csv"}, p.Keys)
 	assert.Contains(t, body, "<Size>10</Size>")
 	assert.Contains(t, body, "<StorageClass>STANDARD</StorageClass>")
-	assert.Equal(t, uint64(1), index.Stats().Crawls)
+	assert.Equal(t, uint64(1), index.Stats().Learned)
 
 	deleted := do(t, h, clientRequest{
 		method: http.MethodDelete, target: "/bucket/datasets/2027/b.csv",
@@ -443,7 +436,7 @@ func TestConfirmedPutAndDeleteUpdateTheIndexWithoutACrawl(t *testing.T) {
 	resp, p, _ = listQuery(t, h, tenantA, "rw", "list-type=2&prefix=datasets/2027/")
 	require.Equal(t, http.StatusOK, resp.StatusCode)
 	assert.Equal(t, []string{"datasets/2027/c.csv"}, p.Keys)
-	assert.Equal(t, uint64(1), index.Stats().Crawls)
+	assert.Equal(t, uint64(1), index.Stats().Learned)
 }
 
 func TestZeroTimeoutUsesAnAvailableIndexWithoutContactingUpstream(t *testing.T) {
@@ -491,6 +484,31 @@ func TestAnAmbiguousPutLeavesThePageDirtyEvenInIndexFirstMode(t *testing.T) {
 	resp, _, _ := listQuery(t, h, tenantA, "rw", "list-type=2&prefix=datasets/2027/")
 	assert.Equal(t, http.StatusInternalServerError, resp.StatusCode)
 	assert.Empty(t, resp.Header.Get("X-Cache"))
+}
+
+func TestIndexLearnsOnDemandWithoutStartingUpstreamScans(t *testing.T) {
+	h, upstream, store, index := newIndexedProxy(t, 0)
+	require.Zero(t, upstream.count())
+	require.False(t, index.Covers("bucket", tenantA+"/datasets/2026/"))
+
+	resp, first, _ := listQuery(t, h, tenantA, "rw", "list-type=2&prefix=datasets/&max-keys=1")
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.True(t, first.Truncated)
+	require.False(t, index.Covers("bucket", tenantA+"/datasets/"))
+
+	resp, _, _ = listQuery(t, h, tenantA, "rw", "list-type=2&prefix=datasets/2027/")
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	require.Empty(t, resp.Header.Get("X-Cache"))
+	require.True(t, index.Covers("bucket", tenantA+"/datasets/2027/"))
+	require.False(t, index.Covers("bucket", tenantA+"/datasets/2026/"))
+	before := upstream.count()
+	down(store)
+
+	resp, page, _ := listQuery(t, h, tenantA, "rw", "list-type=2&prefix=datasets/2027/&max-keys=10")
+	require.Equal(t, http.StatusOK, resp.StatusCode)
+	assert.Equal(t, "INDEX", resp.Header.Get("X-Cache"))
+	assert.Equal(t, []string{"datasets/2027/b.csv"}, page.Keys)
+	assert.Equal(t, before, upstream.count())
 }
 
 func TestABatchDeleteAndACopyKeepTheirPagesFromTheIndex(t *testing.T) {

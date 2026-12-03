@@ -123,14 +123,13 @@ func (c *clock) advance(d time.Duration) {
 	c.mu.Unlock()
 }
 
-func newIndex(t *testing.T, s *store, tweaks ...func(*Options)) (*Index, *clock) {
+func newIndex(t *testing.T, s *store, tweaks ...func(*Options)) (*testIndex, *clock) {
 	t.Helper()
 	c := &clock{now: time.Unix(1_800_000_000, 0)}
 	opts := Options{
 		Scopes:       []Scope{{Bucket: "bucket", Prefix: "acme/"}},
 		MaxBytes:     1 << 20,
 		MaxAge:       time.Hour,
-		ScanTimeout:  time.Minute,
 		CursorSecret: []byte("pepper"),
 		Now:          c.Now,
 	}
@@ -139,8 +138,7 @@ func newIndex(t *testing.T, s *store, tweaks ...func(*Options)) (*Index, *clock)
 	}
 	x, err := New(opts)
 	require.NoError(t, err)
-	x.Start(s.fetch)
-	return x, c
+	return &testIndex{Index: x, fetch: s.fetch, scanTimeout: time.Minute}, c
 }
 
 // page is a parsed answer.
@@ -156,7 +154,7 @@ type page struct {
 	Prefixes    []string `xml:"CommonPrefixes>Prefix"`
 }
 
-func ask(t *testing.T, x *Index, raw string, cursor *Cursor, token string) (page, error) {
+func ask(t *testing.T, x *testIndex, raw string, cursor *Cursor, token string) (page, error) {
 	t.Helper()
 	q, err := url.ParseQuery(raw)
 	require.NoError(t, err)
@@ -175,7 +173,7 @@ func ask(t *testing.T, x *Index, raw string, cursor *Cursor, token string) (page
 
 // walk pages through a listing the way a client does, and returns every
 // entry it was given, keys and common prefixes alike.
-func walk(t *testing.T, x *Index, raw string) []string {
+func walk(t *testing.T, x *testIndex, raw string) []string {
 	t.Helper()
 	q, err := url.ParseQuery(raw)
 	require.NoError(t, err)
@@ -233,6 +231,39 @@ func TestNothingIsAnsweredBeforeTheFirstCrawl(t *testing.T) {
 	assert.False(t, x.Covers("bucket", "acme/"))
 }
 
+func TestACompleteObservedPrefixExpiresWithoutUpstreamWork(t *testing.T) {
+	x, clock := newIndex(t, newStore())
+	q := url.Values{"list-type": {"2"}, "prefix": {"acme/team/"}}
+	const body = `<ListBucketResult><Name>bucket</Name><Prefix>acme/team/</Prefix><IsTruncated>false</IsTruncated></ListBucketResult>`
+	o := x.Observe("bucket", q)
+	require.NotNil(t, o)
+	o.Complete(http.StatusOK, []byte(body))
+	require.True(t, x.Covers("bucket", "acme/team/2027/"))
+	require.False(t, x.Covers("bucket", "acme/"))
+
+	x.Claimed([]string{"bucket/acme/team/key"})
+	x.Confirm("bucket/acme/team/key", &Entry{ETag: "etag"})
+	assert.True(t, x.Covers("bucket", "acme/team/"))
+	clock.advance(time.Hour)
+	assert.False(t, x.Covers("bucket", "acme/team/"))
+	assert.Equal(t, uint64(1), x.Stats().Learned)
+}
+
+func TestARefusedObservedPrefixDropsOverlappingCoverage(t *testing.T) {
+	x, _ := newIndex(t, newStore())
+	parent := url.Values{"list-type": {"2"}, "prefix": {"acme/"}}
+	parentBody := []byte(`<ListBucketResult><Name>bucket</Name><Prefix>acme/</Prefix><IsTruncated>false</IsTruncated></ListBucketResult>`)
+	x.Observe("bucket", parent).Complete(http.StatusOK, parentBody)
+	require.True(t, x.Covers("bucket", "acme/team/"))
+
+	child := url.Values{"list-type": {"2"}, "prefix": {"acme/team/"}}
+	x.Observe("bucket", child).Complete(http.StatusForbidden, nil)
+	x.Observe("bucket", parent).Complete(http.StatusOK, parentBody)
+	assert.False(t, x.Covers("bucket", "acme/team/"))
+	x.Observe("bucket", child).Complete(http.StatusOK, []byte(`<ListBucketResult><Name>bucket</Name><Prefix>acme/team/</Prefix><IsTruncated>false</IsTruncated></ListBucketResult>`))
+	assert.True(t, x.Covers("bucket", "acme/team/"))
+}
+
 func TestAListingOutsideTheScopeIsNotAnswered(t *testing.T) {
 	x, _ := newIndex(t, newStore(tree...))
 	require.NoError(t, x.Crawl(context.Background()))
@@ -258,7 +289,7 @@ func TestACrawlThatFailsHalfwayPublishesNothingAndKeepsThePreviousOne(t *testing
 	got := walk(t, x, "list-type=2&prefix=acme/")
 	assert.NotContains(t, got, "acme/b.csv", "half an inventory is never published")
 	assert.Len(t, got, 7, "the previous one is still in use")
-	assert.Equal(t, uint64(1), x.Stats().CrawlFailures)
+	assert.Equal(t, uint64(1), x.crawlFailures)
 }
 
 func TestACrawlTheObjectStoreRefusesDropsTheInventory(t *testing.T) {
@@ -279,27 +310,6 @@ func TestACrawlTheObjectStoreRefusesDropsTheInventory(t *testing.T) {
 	s.mu.Unlock()
 	require.Error(t, x.Crawl(context.Background()))
 	assert.False(t, x.Covers("bucket", "acme/"), "a refusal does: the object store no longer agrees with it")
-}
-
-func TestARefusedScopeCannotUseAnOverlappingInventory(t *testing.T) {
-	ctx := context.Background()
-	parent := Scope{Bucket: "bucket", Prefix: "acme/"}
-	child := Scope{Bucket: "bucket", Prefix: "acme/data/"}
-	s := newStore(tree...)
-	x, _ := newIndex(t, s, func(o *Options) { o.Scopes = []Scope{parent, child} })
-	require.NoError(t, x.Crawl(ctx))
-
-	s.pages, s.failPage, s.failStatus = 0, 1, http.StatusForbidden
-	require.ErrorIs(t, x.crawlScope(ctx, child), errDefinitive)
-	assert.False(t, x.Covers("bucket", "acme/data/2026/"))
-	assert.False(t, x.Covers("bucket", "acme/"))
-	assert.True(t, x.Covers("bucket", "acme/new/"))
-
-	s.failPage = 0
-	require.NoError(t, x.crawlScope(ctx, parent))
-	assert.False(t, x.Covers("bucket", "acme/data/2026/"))
-	require.NoError(t, x.crawlScope(ctx, child))
-	assert.True(t, x.Covers("bucket", "acme/data/2026/"))
 }
 
 func TestAMalformedCrawlIsNotPublished(t *testing.T) {
@@ -390,7 +400,7 @@ func TestDelimiterRollsUpCommonPrefixesAcrossPages(t *testing.T) {
 
 // walkOrdered is walk for pages of one entry, where the order across pages
 // is the order of the listing.
-func walkOrdered(t *testing.T, x *Index, raw string) []string { return walk(t, x, raw) }
+func walkOrdered(t *testing.T, x *testIndex, raw string) []string { return walk(t, x, raw) }
 
 func TestStartAfterAndMaxKeys(t *testing.T) {
 	x, _ := newIndex(t, newStore(tree...))

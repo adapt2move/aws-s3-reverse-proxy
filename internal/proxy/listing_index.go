@@ -25,8 +25,6 @@ package proxy
 
 import (
 	"bytes"
-	"context"
-	"fmt"
 	"io"
 	"net/http"
 	"net/url"
@@ -36,7 +34,6 @@ import (
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/listcache"
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/listindex"
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/s3"
-	"github.com/Kriechi/aws-s3-reverse-proxy/internal/sigv4"
 )
 
 // listingIndexed is the X-Cache value and access-log result of a listing
@@ -155,34 +152,26 @@ func servedListing(req *http.Request, header http.Header, body []byte, age time.
 	}
 }
 
-// fetchIndexPage is the index's way to the object store: one page of a
-// crawl, signed with the proxy's credentials like any background request.
-func (h *Handler) fetchIndexPage(ctx context.Context, bucket string, query url.Values) (int, []byte, error) {
-	endpoint := h.cfg.UpstreamEndpoint
-	if endpoint == "" {
-		endpoint = fmt.Sprintf("s3.%s.amazonaws.com", h.cfg.UpstreamRegion)
+// fetchObservedListing adds a complete live listing to the prefix index
+// before tenant rewriting. The request itself supplies all inventory data.
+func (h *Handler) fetchObservedListing(req *http.Request, st *requestState) listingAnswer {
+	observation := h.cfg.ListIndex.Observe(st.operation.Bucket, req.URL.Query())
+	answer := h.fetchListing(req, st.maxRewriteSize)
+	if observation == nil {
+		return answer
 	}
-	u := url.URL{Scheme: h.cfg.UpstreamScheme, Host: endpoint, Path: "/" + bucket, RawQuery: query.Encode()}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u.String(), nil)
+	if answer.err != nil {
+		observation.Complete(0, nil)
+		return answer
+	}
+	if answer.resp.StatusCode != http.StatusOK {
+		observation.Complete(answer.resp.StatusCode, nil)
+		return answer
+	}
+	body, err := s3.DecodeContentEncoding(answer.body, answer.resp.Header.Get("Content-Encoding"), st.maxRewriteSize)
 	if err != nil {
-		return 0, nil, err
+		body = nil
 	}
-	req.Header.Set("X-Amz-Content-Sha256", sigv4.EmptyPayloadSHA256)
-	if err := h.cfg.UpstreamSigner.Sign(req, h.cfg.UpstreamRegion, time.Now()); err != nil {
-		return 0, nil, err
-	}
-	resp, err := h.roundTrip(req)
-	if err != nil {
-		return 0, nil, err
-	}
-	defer resp.Body.Close()
-	body, err := s3.ReadCapped(resp.Body, h.cfg.Limits.RewriteBody, "list index page")
-	if err != nil {
-		return 0, nil, err
-	}
-	body, err = s3.DecodeContentEncoding(body, resp.Header.Get("Content-Encoding"), h.cfg.Limits.RewriteBody)
-	if err != nil {
-		return 0, nil, err
-	}
-	return resp.StatusCode, body, nil
+	observation.Complete(answer.resp.StatusCode, body)
+	return answer
 }

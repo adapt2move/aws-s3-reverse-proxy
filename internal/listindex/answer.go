@@ -93,7 +93,7 @@ type Answer struct {
 	// Body is an upstream-shaped ListObjectsV2 document: keys carry the
 	// tenant prefix, exactly as the object store would have sent them.
 	Body []byte
-	// Age is how long ago the crawl the page comes from began.
+	// Age is time since the upstream request that supplied the inventory began.
 	Age time.Duration
 }
 
@@ -109,9 +109,11 @@ func (x *Index) Answer(q Query) (*Answer, error) {
 	if !ok {
 		return nil, ErrNotCovered
 	}
-	if x.horizon[g.scope] >= g.startSeq {
-		x.refusals.Add(1)
-		return nil, ErrDirty
+	for s, horizon := range x.horizon {
+		if s.Bucket == g.scope.Bucket && strings.HasPrefix(g.scope.Prefix, s.Prefix) && horizon >= g.startSeq {
+			x.refusals.Add(1)
+			return nil, ErrDirty
+		}
 	}
 
 	// Where the page begins: after the cursor's position — S3 ignores
@@ -145,7 +147,7 @@ func (x *Index) Answer(q Query) (*Answer, error) {
 				continue
 			}
 		}
-		if q.FetchOwner && entries[i].optimistic {
+		if q.FetchOwner && (entries[i].optimistic || entries[i].Owner == nil) {
 			return nil, ErrUnsupported
 		}
 		contents = append(contents, entries[i])

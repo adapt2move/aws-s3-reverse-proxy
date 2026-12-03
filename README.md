@@ -700,10 +700,10 @@ answer for up to `--list-fallback-max-age`.
 Flags, consistency rules and metrics: [docs/listing-fallback.md](docs/listing-fallback.md).
 
 With `--list-index-scope` as well, the proxy keeps a complete inventory of the
-keys under the configured upstream prefixes, crawled in the background, and
+keys under prefixes learned from complete live listings, and
 answers from it the listings the fallback has no answer to — a sub-folder
 nobody listed before the outage, the next page of one. Successful single-object
-PUTs and DELETEs update the inventory between daily crawls. Set
+PUTs and DELETEs update the inventory without extending its TTL. Set
 `--list-fallback-timeout=0` to serve an available index page before making a
 live request. See [docs/list-index.md](docs/list-index.md).
 

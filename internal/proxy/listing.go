@@ -86,7 +86,7 @@ func (h *Handler) forwardListing(req *http.Request, st *requestState) (*http.Res
 	if h.cfg.ListFallbackTimeout == 0 {
 		// With no index page to serve, try the upstream normally. Exact
 		// remembered answers remain available on upstream failure.
-		answer := h.fetchListing(req, st.maxRewriteSize)
+		answer := h.fetchObservedListing(req, st)
 		answer.settle(capture)
 		if answer.failed() && !errors.Is(answer.err, errListingTooLarge) && remembered != nil {
 			st.cacheResult = listingFallback
@@ -98,7 +98,7 @@ func (h *Handler) forwardListing(req *http.Request, st *requestState) (*http.Res
 	if remembered == nil && !h.indexCovers(req, st) {
 		// With nothing to fall back on, there is nothing to gain from giving
 		// up early: the request waits for the object store like any other.
-		answer := h.fetchListing(req, st.maxRewriteSize)
+		answer := h.fetchObservedListing(req, st)
 		answer.settle(capture)
 		return answer.resp, answer.err
 	}
@@ -107,7 +107,7 @@ func (h *Handler) forwardListing(req *http.Request, st *requestState) (*http.Res
 	// runs on the background work's context rather than the client's.
 	ctx, cancel := context.WithTimeout(h.listingWork.ctx, listingWorkTimeout)
 	answers := make(chan listingAnswer, 1)
-	go func() { answers <- h.fetchListing(req.WithContext(ctx), st.maxRewriteSize) }()
+	go func() { answers <- h.fetchObservedListing(req.WithContext(ctx), st) }()
 	timer := time.NewTimer(h.cfg.ListFallbackTimeout)
 	defer timer.Stop()
 

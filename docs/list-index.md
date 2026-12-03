@@ -6,17 +6,11 @@ covers a client that lists the same prefixes over and over. It does not cover
 the workflow that matters most in an outage: a client that opens a sub-folder
 nobody listed before, or pages further than anybody paged before.
 
-The list index is the fallback's second tier for exactly that. Name one or
-more upstream prefixes with `--list-index-scope`, and the proxy keeps a
-complete inventory of the keys under each in memory — listed in full in the
-background, every `--list-index-interval`. When the object store does not
-answer a listing, the fallback has no remembered answer to it, and the listing
-lies inside a scope, the page is built from the inventory: any prefix inside
-the scope, with or without a delimiter, any `max-keys`, `start-after`, and
-pagination through tokens of its own.
-
-It is off by default, and needs `--list-fallback`: it is the fallback's second
-tier and follows the fallback's write tracking.
+The index learns a prefix when a client LIST gets a complete `ListObjectsV2`
+answer from the object store. It keeps that inventory in memory for
+`--list-index-max-age` (the TTL). It never lists on startup or on a schedule,
+and never fetches missing pages. It needs `--list-fallback` for write tracking
+and is enabled by one or more `--list-index-scope` flags.
 
 ## When it answers
 
@@ -34,13 +28,13 @@ With a positive `--list-fallback-timeout`, listings are upstream-first:
 
 With `--list-fallback-timeout=0`, a usable index page answers immediately
 without sending that listing to the object store. Proxy authentication and
-authorization still apply. The proxy trusts its inventory until the next scan,
+authorization still apply. The proxy trusts its inventory until it expires,
 so upstream-side changes, including access changes, are not discovered by
 those requests. If the index cannot answer, the listing goes upstream, and a
 remembered exact answer is available on upstream failure.
 
 A page answered from the index carries `X-Cache: INDEX` and an `Age` header
-measured from the crawl's start, even for pages with optimistic updates.
+measured from the live listing's start, even for pages with optimistic updates.
 The access log records `cache=index`.
 
 It answers `ListObjectsV2` (`list-type=2`) only, with `prefix`, `delimiter`
@@ -52,7 +46,7 @@ key one stands for.
 
 ## What a page contains
 
-The same document the object store would have sent, built from what the crawl
+The same document the object store would have sent, built from what the live listing
 recorded of each object: `Key`, `Size`, `LastModified`, `ETag`,
 `StorageClass`, and `Owner` when `fetch-owner` is set. Checksum fields
 (`ChecksumAlgorithm`, `ChecksumType`) and `RestoreStatus` are not recorded,
@@ -80,58 +74,33 @@ starts with the scope's prefix; when scopes nest, the most specific one with a
 usable inventory answers. The flag is repeatable; `LIST_INDEX_SCOPES` takes
 one scope per line, or a comma-separated list.
 
-Each round lists the scopes one after the other, each one in full: a
-`ListObjectsV2` without a delimiter, 1000 keys a page, following the object
-store's continuation tokens to the end, requested with `encoding-type=url` and
-`fetch-owner=true`. Sizing it is a matter of keys: a scope with a million keys
-costs a thousand listing requests per round and, at roughly 100 bytes plus the
-key, ETag and timestamp per object, around 200 MiB.
+A configured scope is an allowlist for learning. A narrower prefix is learned
+only after a successful, complete, ungrouped `ListObjectsV2` response for that
+prefix. Delimiter listings, truncated responses, continuations, and requests
+starting after a key cannot establish complete coverage. They can still be
+remembered as exact answers by the listing fallback. A complete empty result
+is a valid inventory.
 
-## What keeps it consistent
+## Consistency and TTL
 
-  * **An inventory is published whole, or not at all.** Every page has to
-    arrive and pass the checks — the bucket asked for, the prefix asked for,
-    keys URL-encoded as requested, every key inside the scope and strictly
-    after the one before, a new continuation token on every truncated page, no
-    rolled-up prefixes. A crawl that fails halfway, runs past
-    `--list-index-scan-timeout`, or would exceed `--list-index-max-bytes`
-    publishes nothing. An empty scope is a valid, empty inventory.
-  * **An inventory is as old as its crawl's start,** and is not used after
-    `--list-index-max-age`. After a failed crawl the previous inventory stays
-    in use until then — and no longer. A crawl the object store *refuses*
-    (`4xx` other than `408`/`429`) drops the previous inventory at once: the
-    bucket is gone or no longer reachable with these credentials, and the
-    inventory describes a state the object store no longer agrees with.
-    Index listings overlapping that scope stay unavailable until a crawl of
-    the refused scope succeeds, even when a wider inventory still exists.
-  * **A write through this proxy makes the pages that cover it dirty.** Every
-    write the listing fallback tracks — `PutObject`, `CopyObject`,
-    `DeleteObject`, every key of a `DeleteObjects`, `CompleteMultipartUpload`,
-    and the in-place encryption repair of a legacy object — marks its key the
-    moment it is claimed, before it is sent upstream. A page whose key range
-    contains a dirty key is not answered: one with no next page covers
-    everything after its start; one with a next page covers its start up to
-    the last key it consumed, including every key rolled up into a common
-    prefix on it. Pages elsewhere in the scope keep being answered.
-  * **A confirmed single-object PUT or DELETE updates the inventory.** PUT
-    uses the accepted upload size, the response ETag, and the response Date
-    (or the proxy clock if missing) as an approximate modification time.
-    Storage class defaults to STANDARD unless returned by the store. A page
-    requesting owner metadata goes upstream if it includes an optimistic
-    entry. DELETE removes the key. A crawl already in progress replays
-    these changes before publishing. Neither write triggers a full scan.
-  * **Other writes stay dirty until a crawl begun after they ended publishes.**
-    This includes contested writes to the same key, PUTs without usable
-    metadata, changes over the index memory budget, batch deletes, copies,
-    and multipart completions. A write that was sent and never answered
-    stays in flight for as long as the
-    listing fallback holds it (`--list-fallback-max-age`): the object store may
-    still apply it. A refused write is treated like any other: conservative,
-    and cleared by the next crawl.
-
-Dirty keys are tracked one by one up to 10 000. Beyond that, the ones whose
-writes have ended are folded into one mark per scope, which keeps the whole
-scope from being answered until the next crawl that began after them.
+- A learned inventory expires 24 hours after the source request started by
+  default. Index hits and writes do not extend its TTL. After expiry, the
+  next client LIST goes upstream and can repopulate the prefix. A cold or
+  restarted proxy starts empty. Untouched prefixes cause no S3 calls.
+- Confirmed single-object PUT and DELETE responses update existing covering
+  inventories immediately. PUT uses the accepted upload size, response ETag,
+  approximate modification time from the response Date, and STANDARD storage
+  unless the store reports another class. A page requesting an unknown owner
+  goes upstream. DELETE removes the key.
+- Concurrent or ambiguous writes, copies, batch deletes, multipart
+  completions and repairs can leave individual keys dirty. Affected pages go
+  upstream until a complete live listing reestablishes coverage. Confirmed
+  writes that overlap a live listing are replayed before it is published.
+- A definitive upstream 403 or 404 for an eligible live LIST discards
+  overlapping inventories. That prefix remains unavailable from the index
+  until the refusal expires or a complete listing of it succeeds. Writes
+  outside the proxy and provider-side
+  changes can be invisible until the existing inventory expires.
 
 ## Continuation tokens
 
@@ -166,34 +135,13 @@ a valid page, and the next token continues it.
 | --- | --- | --- |
 | `--list-index-scope` (`LIST_INDEX_SCOPES`) | none | `bucket/prefix` to keep an inventory of; repeatable. Setting one turns the index on |
 | `--list-index-max-bytes` (`LIST_INDEX_MAX_BYTES`) | 128 MiB | memory all inventories may occupy together |
-| `--list-index-max-age` (`LIST_INDEX_MAX_AGE`) | `48h` | how old an inventory may be, from its crawl's start, and still be answered from |
-| `--list-index-interval` (`LIST_INDEX_INTERVAL`) | `24h` | pause between two rounds of crawls; at least `10s` |
-| `--list-index-scan-timeout` (`LIST_INDEX_SCAN_TIMEOUT`) | `10m` | how long one crawl of one scope may take before it is abandoned |
+| `--list-index-max-age` (`LIST_INDEX_MAX_AGE`) | `24h` | TTL measured from the start of the source listing |
 
-For deployments where the proxy sees nearly all writes, enable index-first
-listings with `LIST_FALLBACK_TIMEOUT=0s`. Set `LIST_INDEX_INTERVAL=24h` and
-`LIST_INDEX_MAX_AGE=48h` to replace any shorter settings already in use.
-
-Startup refuses an index without `--list-fallback`, a `--list-index-max-age`
-that is not longer than the interval, an interval under ten seconds, and a
-scope named twice. It warns when the maximum age is shorter than interval
-plus scan timeout, which can leave a scope without a usable inventory after a
-slow crawl.
-
-While a scope is being crawled, its new inventory is built next to the one in
-use, so memory can briefly reach `--list-index-max-bytes` plus the inventory
-being replaced. Pages of a crawl are buffered up to `--max-rewrite-body-size`
-each.
-
-## What it cannot see
-
-The same as the listing fallback: writes that do not pass through this process
-— another replica, another client, a lifecycle rule — can be missing from an
-index page for up to `--list-index-max-age`. Each replica keeps and crawls its
-own inventories; nothing is shared between replicas but the token key, and
-nothing is persisted: a restart starts with none, and the first crawl starts
-at once. Purging the cache (`POST /cache/purge`) empties the index too, and a
-crawl running at the time does not publish.
+The previous `--list-index-interval` and `--list-index-scan-timeout` flags
+and their environment variables are accepted for configuration compatibility
+and ignored. Set `LIST_FALLBACK_TIMEOUT=0s` to prefer the index when it has a
+usable page. Existing background refreshes of exact listing answers are
+controlled separately by `LIST_FALLBACK_REFRESH_DELAY`.
 
 ## Observability
 
@@ -201,10 +149,9 @@ crawl running at the time does not publish.
 | --- | --- |
 | `s3proxy_cache_lookups_total{operation="ListObjects",result="index"}` | listings answered from the index |
 | `s3proxy_list_index_generations`, `s3proxy_list_index_entries`, `s3proxy_list_index_bytes`, `s3proxy_list_index_capacity_bytes` | what the index holds |
-| `s3proxy_list_index_crawls_total`, `s3proxy_list_index_crawl_failures_total` | crawls begun, and the ones that published nothing |
+| `s3proxy_list_index_learned_total` | complete live listings published to the index |
 | `s3proxy_list_index_answers_total` | pages answered from an inventory |
 | `s3proxy_list_index_refusals_total` | pages not answered because a write may have changed them |
 | `s3proxy_list_index_dirty_keys` | written keys the inventories do not reflect yet |
 
-A failed crawl is logged as a warning with its reason. A page the index would
-not answer is logged at debug level.
+When the index serves a fallback response after an upstream failure, the reason is logged.

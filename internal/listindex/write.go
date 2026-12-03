@@ -6,7 +6,7 @@ import (
 )
 
 // confirmedChange is a PUT with known metadata or a DELETE (nil entry).
-// It is retained only while a crawl that started before the write may still
+// It is retained only while a listing that started before the write may still
 // publish an inventory that needs the change.
 type confirmedChange struct {
 	key   string
@@ -15,7 +15,7 @@ type confirmedChange struct {
 
 // Confirm releases a claim after a successful PUT or DELETE and updates
 // every covering inventory. Contested writes and updates that would exceed
-// the inventory budget stay dirty for the next crawl.
+// the inventory budget stay dirty for the next complete listing.
 func (x *Index) Confirm(key string, entry *Entry) {
 	x.mu.Lock()
 	defer x.mu.Unlock()
@@ -40,6 +40,7 @@ func (x *Index) Confirm(key string, entry *Entry) {
 		local.Key, local.Owner, local.optimistic = objectKey, nil, true
 		change.entry = &local
 	}
+	x.expireLocked()
 	var bytes int64
 	for s, g := range x.gens {
 		bytes += g.bytes

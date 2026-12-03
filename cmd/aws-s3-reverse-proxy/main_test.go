@@ -247,13 +247,11 @@ func TestStartupRejectsAListIndexWithoutBounds(t *testing.T) {
 		change func(*config.Options)
 		want   string
 	}{
-		"no fallback":  {func(o *config.Options) { o.ListFallback = false }, "requires --list-fallback"},
-		"max bytes":    {func(o *config.Options) { o.ListIndexMaxBytes = 0 }, "--list-index-max-bytes"},
-		"interval":     {func(o *config.Options) { o.ListIndexInterval = time.Second }, "--list-index-interval"},
-		"scan timeout": {func(o *config.Options) { o.ListIndexScanTimeout = 0 }, "--list-index-scan-timeout"},
-		"max age":      {func(o *config.Options) { o.ListIndexMaxAge = o.ListIndexInterval }, "--list-index-max-age"},
-		"scope":        {func(o *config.Options) { o.ListIndexScopes = []string{"/tenant/"} }, "scope"},
-		"twice":        {func(o *config.Options) { o.ListIndexScopes = []string{"bucket/a/,bucket/a/"} }, "twice"},
+		"no fallback": {func(o *config.Options) { o.ListFallback = false }, "requires --list-fallback"},
+		"max bytes":   {func(o *config.Options) { o.ListIndexMaxBytes = 0 }, "--list-index-max-bytes"},
+		"max age":     {func(o *config.Options) { o.ListIndexMaxAge = 0 }, "--list-index-max-age"},
+		"scope":       {func(o *config.Options) { o.ListIndexScopes = []string{"/tenant/"} }, "scope"},
+		"twice":       {func(o *config.Options) { o.ListIndexScopes = []string{"bucket/a/,bucket/a/"} }, "twice"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			opts := baseOptions(t)
@@ -264,8 +262,6 @@ func TestStartupRejectsAListIndexWithoutBounds(t *testing.T) {
 			opts.ListIndexScopes = []string{"bucket/tenant/"}
 			opts.ListIndexMaxBytes = 1 << 20
 			opts.ListIndexMaxAge = time.Hour
-			opts.ListIndexInterval = 5 * time.Minute
-			opts.ListIndexScanTimeout = time.Minute
 			c.change(&opts)
 			_, _, _, err := buildProxy(opts)
 			assert.ErrorContains(t, err, c.want)
