@@ -264,6 +264,49 @@ func TestARefusedObservedPrefixDropsOverlappingCoverage(t *testing.T) {
 	assert.True(t, x.Covers("bucket", "acme/team/"))
 }
 
+func TestAnOverlappedRefusalStillInvalidatesAnOlderInventory(t *testing.T) {
+	q := url.Values{"list-type": {"2"}, "prefix": {"acme/team/"}}
+	body := []byte(`<ListBucketResult><Name>bucket</Name><Prefix>acme/team/</Prefix><IsTruncated>false</IsTruncated></ListBucketResult>`)
+	for _, status := range []int{http.StatusOK, http.StatusBadGateway} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			x, _ := newIndex(t, newStore())
+			x.Observe("bucket", q).Complete(http.StatusOK, body)
+			old := x.Observe("bucket", q)
+			newer := x.Observe("bucket", q)
+			newer.Complete(status, body)
+			old.Complete(http.StatusForbidden, nil)
+			assert.Equal(t, status == http.StatusOK, x.Covers("bucket", q.Get("prefix")))
+		})
+	}
+}
+
+func TestAnOverlappedRefusalAllowsANewerSuccessToRestoreCoverage(t *testing.T) {
+	x, _ := newIndex(t, newStore())
+	q := url.Values{"list-type": {"2"}, "prefix": {"acme/team/"}}
+	old := x.Observe("bucket", q)
+	newer := x.Observe("bucket", q)
+	old.Complete(http.StatusForbidden, nil)
+	newer.Complete(http.StatusOK, []byte(`<ListBucketResult><Name>bucket</Name><Prefix>acme/team/</Prefix><IsTruncated>false</IsTruncated></ListBucketResult>`))
+	assert.True(t, x.Covers("bucket", q.Get("prefix")))
+}
+
+func TestANewerParentInventoryCanAnswerADirtyChildPrefix(t *testing.T) {
+	x, _ := newIndex(t, newStore())
+	child := url.Values{"list-type": {"2"}, "prefix": {"acme/team/"}}
+	x.Observe("bucket", child).Complete(http.StatusOK, []byte(`<ListBucketResult><Name>bucket</Name><Prefix>acme/team/</Prefix><IsTruncated>false</IsTruncated></ListBucketResult>`))
+	key := []string{"bucket/acme/team/key"}
+	x.Claimed(key)
+	x.Released(key)
+	_, err := ask(t, x, "list-type=2&prefix=acme/team/", nil, "")
+	require.ErrorIs(t, err, ErrDirty)
+
+	parent := url.Values{"list-type": {"2"}, "prefix": {"acme/"}}
+	x.Observe("bucket", parent).Complete(http.StatusOK, []byte(`<ListBucketResult><Name>bucket</Name><Prefix>acme/</Prefix><IsTruncated>false</IsTruncated><Contents><Key>acme/team/key</Key><Size>5</Size></Contents></ListBucketResult>`))
+	p, err := ask(t, x, "list-type=2&prefix=acme/team/", nil, "")
+	require.NoError(t, err)
+	assert.Equal(t, []string{"acme/team/key"}, p.Keys)
+}
+
 func TestAListingOutsideTheScopeIsNotAnswered(t *testing.T) {
 	x, _ := newIndex(t, newStore(tree...))
 	require.NoError(t, x.Crawl(context.Background()))

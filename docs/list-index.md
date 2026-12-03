@@ -70,8 +70,8 @@ A scope is `bucket/prefix`, where the prefix is the **upstream** one — the
 tenant prefix included. `--list-index-scope=data/7f3a…e1/` indexes one tenant;
 `--list-index-scope=data/` indexes the whole bucket, every tenant together.
 A listing is covered when it is in the scope's bucket and its upstream prefix
-starts with the scope's prefix; when scopes nest, the most specific one with a
-usable inventory answers. The flag is repeatable; `LIST_INDEX_SCOPES` takes
+starts with the scope's prefix; when learned inventories overlap, the newest
+covering inventory answers. The flag is repeatable; `LIST_INDEX_SCOPES` takes
 one scope per line, or a comma-separated list.
 
 A configured scope is an allowlist for learning. A narrower prefix is learned

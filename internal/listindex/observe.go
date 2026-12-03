@@ -13,6 +13,7 @@ type Observation struct {
 	index   *Index
 	scope   Scope
 	seq     uint64
+	epoch   uint64
 	started time.Time
 }
 
@@ -37,7 +38,7 @@ func (x *Index) Observe(bucket string, q url.Values) *Observation {
 	defer x.mu.Unlock()
 	x.seq++
 	x.observing[scope] = x.seq
-	return &Observation{index: x, scope: scope, seq: x.seq, started: x.now()}
+	return &Observation{index: x, scope: scope, seq: x.seq, epoch: x.epoch, started: x.now()}
 }
 
 // Complete learns from a whole response only. It never follows a token or
@@ -58,15 +59,24 @@ func (o *Observation) Complete(status int, decodedBody []byte) {
 
 	x.mu.Lock()
 	defer x.mu.Unlock()
-	if x.observing[o.scope] != o.seq {
+	if x.epoch != o.epoch {
 		return
 	}
-	defer func() {
+	defer x.collectLocked()
+	current := x.observing[o.scope] == o.seq
+	if current {
 		delete(x.observing, o.scope)
-		x.collectLocked()
-	}()
+	}
+	if x.now().Sub(o.started) >= x.maxAge {
+		return
+	}
 	if status == http.StatusForbidden || status == http.StatusNotFound {
 		x.expireLocked()
+		// A later in-flight request may fail transiently. Only a newer
+		// successful listing of this exact prefix supersedes a refusal.
+		if newer := x.gens[o.scope]; newer != nil && newer.startSeq > o.seq {
+			return
+		}
 		until := x.now().Add(x.maxAge)
 		if _, known := x.refused[o.scope]; !known && len(x.refused) >= x.maxDirty {
 			// Preserve the refusal guarantee without storing an unbounded
@@ -76,19 +86,19 @@ func (o *Observation) Complete(status int, decodedBody []byte) {
 		} else {
 			x.refused[o.scope] = until
 		}
-		for s := range x.gens {
-			if overlappingScopes(s, o.scope) {
+		for s, snapshot := range x.gens {
+			if snapshot.startSeq <= o.seq && overlappingScopes(s, o.scope) {
 				delete(x.gens, s)
 			}
 		}
-		for s := range x.observing {
-			if overlappingScopes(s, o.scope) {
+		for s, seq := range x.observing {
+			if seq <= o.seq && overlappingScopes(s, o.scope) {
 				delete(x.observing, s)
 			}
 		}
 		return
 	}
-	if g == nil || x.now().Sub(o.started) >= x.maxAge {
+	if !current || g == nil {
 		return
 	}
 	g.started, g.startSeq = o.started, o.seq

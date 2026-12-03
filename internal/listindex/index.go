@@ -76,8 +76,9 @@ type Index struct {
 
 	mu sync.Mutex
 	// seq orders write ends against listing starts. It only grows.
-	seq  uint64
-	gens map[Scope]*generation
+	seq   uint64
+	epoch uint64
+	gens  map[Scope]*generation
 	// A refused prefix cannot be answered through a covering inventory
 	// until the refusal expires or a complete live listing confirms it.
 	refused      map[Scope]time.Time
@@ -191,8 +192,8 @@ func (x *Index) Covers(bucket, prefix string) bool {
 	return ok
 }
 
-// generationForLocked finds the youngest usable generation whose scope
-// contains the prefix — the most specific one when scopes nest.
+// generationForLocked finds the newest covering generation. A fresh parent
+// inventory can replace the view of a child affected by a write.
 func (x *Index) generationForLocked(bucket, prefix string) (*generation, bool) {
 	x.expireLocked()
 	if x.now().Before(x.blockedUntil) {
@@ -208,7 +209,7 @@ func (x *Index) generationForLocked(bucket, prefix string) (*generation, bool) {
 		if s.Bucket != bucket || !strings.HasPrefix(prefix, s.Prefix) {
 			continue
 		}
-		if best == nil || len(s.Prefix) > len(best.scope.Prefix) {
+		if best == nil || g.startSeq > best.startSeq {
 			best = g
 		}
 	}
@@ -297,6 +298,7 @@ func (x *Index) Purged() {
 	defer x.mu.Unlock()
 	clear(x.gens)
 	clear(x.observing)
+	x.epoch++
 }
 
 // foldLocked keeps the dirty marks within MaxDirtyKeys, by folding the ended
