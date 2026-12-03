@@ -10,6 +10,7 @@ import (
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/peersync/peerpb"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
 )
 
 // link is the outgoing side towards the peer: what is queued for it, and the
@@ -60,9 +61,15 @@ type delivery struct {
 }
 
 func newLink(s *Syncer, name, address string) (*link, error) {
+	var transport credentials.TransportCredentials
+	if s.opts.AllowPlaintext {
+		transport = insecure.NewCredentials()
+	} else {
+		transport = credentials.NewTLS(s.opts.ClientTLS)
+	}
 	conn, err := grpc.NewClient("passthrough:///"+address,
-		grpc.WithTransportCredentials(credentials.NewTLS(s.opts.ClientTLS)),
-		grpc.WithPerRPCCredentials(peerIdentity{token: s.opts.Token, name: s.opts.Self, boot: s.boot}),
+		grpc.WithTransportCredentials(transport),
+		grpc.WithPerRPCCredentials(peerIdentity{token: s.opts.Token, name: s.opts.Self, boot: s.boot, allowPlaintext: s.opts.AllowPlaintext}),
 		grpc.WithDisableRetry(),
 		grpc.WithNoProxy(),
 	)
@@ -77,13 +84,14 @@ func newLink(s *Syncer, name, address string) (*link, error) {
 
 type peerIdentity struct {
 	token, name, boot string
+	allowPlaintext    bool
 }
 
 func (p peerIdentity) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
 	return map[string]string{headerToken: p.token, headerFrom: p.name, headerBoot: p.boot}, nil
 }
 
-func (peerIdentity) RequireTransportSecurity() bool { return true }
+func (p peerIdentity) RequireTransportSecurity() bool { return !p.allowPlaintext }
 
 func (l *link) poke() {
 	select {

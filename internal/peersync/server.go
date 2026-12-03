@@ -18,10 +18,12 @@ import (
 
 const headerToken = "x-peer-token-bin"
 
-// GRPCServer serves the cache on its dedicated TLS listener.
+// GRPCServer serves the cache on its dedicated peer listener.
 func (s *Syncer) GRPCServer(options ...grpc.ServerOption) *grpc.Server {
+	if !s.opts.AllowPlaintext {
+		options = append(options, grpc.Creds(credentials.NewTLS(s.opts.ServerTLS)))
+	}
 	options = append(options,
-		grpc.Creds(credentials.NewTLS(s.opts.ServerTLS)),
 		grpc.MaxRecvMsgSize(maxBatchBody),
 		grpc.WaitForHandlers(true),
 		grpc.MaxHeaderListSize(64<<10),

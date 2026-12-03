@@ -1,6 +1,7 @@
 package main
 
 import (
+	"crypto/tls"
 	"errors"
 	"google.golang.org/grpc"
 	"net"
@@ -40,7 +41,7 @@ func peerSyncOrNil(p *peerForwarder) proxy.PeerSync {
 
 // buildPeerSync builds the peer sync, or returns nil when it was not asked
 // for. Every part of it is required rather than defaulted away: a sync that
-// starts without TLS would hand decrypted objects to anything on the network.
+// uses plaintext must explicitly rely on an independently secured network.
 func buildPeerSync(opts config.Options, handler *proxy.Handler, objectCache *cache.Cache) (*peersync.Syncer, error) {
 	if !opts.PeerSync {
 		return nil, nil
@@ -52,14 +53,23 @@ func buildPeerSync(opts config.Options, handler *proxy.Handler, objectCache *cac
 	if !isListenAddr(opts.PeerListenAddr) {
 		return nil, errors.New("--peer-sync needs --peer-listen-addr")
 	}
-	serverTLS, clientTLS, err := peersync.LoadTLS(opts.PeerTLSCertFile, opts.PeerTLSKeyFile, opts.PeerTLSCAFile)
-	if err != nil {
-		return nil, err
+	var serverTLS, clientTLS *tls.Config
+	if opts.PeerSyncAllowPlaintext {
+		if opts.PeerTLSCertFile != "" || opts.PeerTLSKeyFile != "" || opts.PeerTLSCAFile != "" {
+			return nil, errors.New("--peer-sync-allow-plaintext cannot be combined with peer TLS files")
+		}
+	} else {
+		var err error
+		serverTLS, clientTLS, err = peersync.LoadTLS(opts.PeerTLSCertFile, opts.PeerTLSKeyFile, opts.PeerTLSCAFile)
+		if err != nil {
+			return nil, err
+		}
 	}
 	syncer, err := peersync.New(peersync.Options{
 		Self:                   opts.PeerSyncSelf,
 		Peers:                  opts.PeerSyncPeers,
 		Token:                  opts.PeerSyncToken,
+		AllowPlaintext:         opts.PeerSyncAllowPlaintext,
 		ServerTLS:              serverTLS,
 		ClientTLS:              clientTLS,
 		Cache:                  objectCache,
@@ -106,7 +116,7 @@ func buildPeerSync(opts config.Options, handler *proxy.Handler, objectCache *cac
 	return syncer, nil
 }
 
-// servePeers starts the dedicated gRPC listener with server TLS.
+// servePeers starts the dedicated gRPC listener.
 func servePeers(opts config.Options, syncer *peersync.Syncer) (*grpc.Server, error) {
 	listener, err := net.Listen("tcp", opts.PeerListenAddr)
 	if err != nil {
@@ -114,7 +124,11 @@ func servePeers(opts config.Options, syncer *peersync.Syncer) (*grpc.Server, err
 	}
 	server := syncer.GRPCServer()
 	go func() {
-		log.Infof("Listening for peer cache sync on %s (gRPC over TLS)", opts.PeerListenAddr)
+		transport := "TLS"
+		if opts.PeerSyncAllowPlaintext {
+			transport = "plaintext gRPC on a trusted network"
+		}
+		log.Infof("Listening for peer cache sync on %s (%s)", opts.PeerListenAddr, transport)
 		if err := server.Serve(listener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
 			log.WithError(err).Errorf("peer listener on %s stopped", opts.PeerListenAddr)
 		}

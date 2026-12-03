@@ -94,14 +94,15 @@ type Options struct {
 	// Self is this pod's name. A peer URL whose host starts with it is this
 	// pod, and skipped, so every pod can be given the same list.
 	Self string
-	// Peers are the base URLs of the peer listeners, https only, each
+	// Peers are the base URLs of the peer listeners, each
 	// optionally preceded by `name=` when the pod name is not the first
 	// label of its host.
 	Peers []string
 	// Token authenticates every peer RPC. At least 16 bytes.
 	Token string
-	// ServerTLS and ClientTLS secure the peer listener and verify the peer
-	// server from the client. See LoadTLS.
+	// AllowPlaintext relies on the operator to secure the network path.
+	AllowPlaintext bool
+	// ServerTLS and ClientTLS secure the listener and verify the server.
 	ServerTLS *tls.Config
 	ClientTLS *tls.Config
 
@@ -222,8 +223,14 @@ func New(opts Options) (*Syncer, error) {
 	if len(opts.Token) < minTokenLength {
 		return nil, fmt.Errorf("peersync: the peer token must be at least %d bytes", minTokenLength)
 	}
-	if opts.ServerTLS == nil || opts.ClientTLS == nil || opts.ClientTLS.InsecureSkipVerify {
-		return nil, errors.New("peersync: peer traffic needs TLS on both ends")
+	scheme, defaultPort := "https", "443"
+	if opts.AllowPlaintext {
+		if opts.ServerTLS != nil || opts.ClientTLS != nil {
+			return nil, errors.New("peersync: plaintext mode cannot use peer TLS settings")
+		}
+		scheme, defaultPort = "http", "80"
+	} else if opts.ServerTLS == nil || opts.ClientTLS == nil || opts.ClientTLS.InsecureSkipVerify {
+		return nil, errors.New("peersync: peer traffic needs verified TLS unless plaintext is explicitly enabled")
 	}
 	if opts.Cache == nil && opts.Listings == nil {
 		return nil, errors.New("peersync: there is neither an object cache nor a listing fallback to sync")
@@ -277,8 +284,8 @@ func New(opts Options) (*Syncer, error) {
 		if err != nil || u.Hostname() == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 			return nil, fmt.Errorf("peersync: %q is not a peer URL", raw)
 		}
-		if u.Scheme != "https" {
-			return nil, fmt.Errorf("peersync: peer %q is not https: peer traffic carries decrypted objects", raw)
+		if u.Scheme != scheme {
+			return nil, fmt.Errorf("peersync: peer %q must use %s in the configured transport mode", raw, scheme)
 		}
 		if !named {
 			name = peerName(u)
@@ -288,7 +295,7 @@ func New(opts Options) (*Syncer, error) {
 		}
 		port := u.Port()
 		if port == "" {
-			port = "443"
+			port = defaultPort
 		}
 		peers = append(peers, net.JoinHostPort(u.Hostname(), port))
 		names = append(names, name)
