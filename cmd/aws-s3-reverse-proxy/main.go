@@ -8,7 +8,6 @@ package main
 import (
 	"context"
 	"errors"
-	"fmt"
 	"net/http"
 	"os"
 	"os/signal"
@@ -232,8 +231,8 @@ func buildListFallback(opts config.Options, index *listindex.Index) (*listcache.
 		return nil, nil
 	}
 	switch {
-	case opts.ListFallbackTimeout <= 0:
-		return nil, errors.New("--list-fallback-timeout must be positive")
+	case opts.ListFallbackTimeout < 0:
+		return nil, errors.New("--list-fallback-timeout must be non-negative")
 	case opts.ListFallbackMaxAge <= 0:
 		return nil, errors.New("--list-fallback-max-age must be positive")
 	case opts.ListFallbackMaxBytes <= 0:
@@ -266,13 +265,6 @@ func buildListFallback(opts config.Options, index *listindex.Index) (*listcache.
 	return listings, nil
 }
 
-// listIndexMinInterval and listIndexMinScanTimeout keep a misconfigured
-// index from crawling the object store in a tight loop.
-const (
-	listIndexMinInterval    = 10 * time.Second
-	listIndexMinScanTimeout = time.Second
-)
-
 // buildListIndex creates the list index, or returns nil when no scope was
 // configured. It needs the listing fallback, whose write tracking it follows
 // and whose second tier it is.
@@ -285,12 +277,8 @@ func buildListIndex(opts config.Options) (*listindex.Index, error) {
 		return nil, errors.New("--list-index-scope requires --list-fallback")
 	case opts.ListIndexMaxBytes <= 0:
 		return nil, errors.New("--list-index-max-bytes must be positive")
-	case opts.ListIndexInterval < listIndexMinInterval:
-		return nil, fmt.Errorf("--list-index-interval must be at least %s", listIndexMinInterval)
-	case opts.ListIndexScanTimeout < listIndexMinScanTimeout:
-		return nil, fmt.Errorf("--list-index-scan-timeout must be at least %s", listIndexMinScanTimeout)
-	case opts.ListIndexMaxAge <= opts.ListIndexInterval:
-		return nil, errors.New("--list-index-max-age must be longer than --list-index-interval, or every inventory expires before the next one is taken")
+	case opts.ListIndexMaxAge <= 0:
+		return nil, errors.New("--list-index-max-age must be positive")
 	}
 	var scopes []listindex.Scope
 	for _, raw := range opts.ListIndexScopes {
@@ -309,10 +297,7 @@ func buildListIndex(opts config.Options) (*listindex.Index, error) {
 		Scopes:       scopes,
 		MaxBytes:     opts.ListIndexMaxBytes,
 		MaxAge:       opts.ListIndexMaxAge,
-		Interval:     opts.ListIndexInterval,
-		ScanTimeout:  opts.ListIndexScanTimeout,
 		CursorSecret: opts.Pepper,
-		Logf:         func(format string, args ...any) { log.Warnf(format, args...) },
 	})
 	if err != nil {
 		return nil, err
@@ -520,9 +505,15 @@ func logListFallbackStartup(opts config.Options) {
 	if !opts.ListFallback {
 		return
 	}
-	log.Infof("Listing fallback on: a listing the object store does not answer within %s, or fails with a "+
-		"server error, is answered with the last answer it gave, if that is at most %s old (up to %d bytes in memory).",
-		opts.ListFallbackTimeout, opts.ListFallbackMaxAge, opts.ListFallbackMaxBytes)
+	if opts.ListFallbackTimeout == 0 {
+		log.Infof("Listing fallback on: prefer the prefix index when it can answer. Other requests go to the object store; "+
+			"on failure, a remembered answer up to %s old can be served (up to %d bytes in memory).",
+			opts.ListFallbackMaxAge, opts.ListFallbackMaxBytes)
+	} else {
+		log.Infof("Listing fallback on: a listing the object store does not answer within %s, or fails with a "+
+			"server error, is answered with the last answer it gave, if that is at most %s old (up to %d bytes in memory).",
+			opts.ListFallbackTimeout, opts.ListFallbackMaxAge, opts.ListFallbackMaxBytes)
+	}
 	log.Warnf("Writes through this proxy drop the remembered listings they affect; writes that bypass it — "+
 		"another replica, another client, a lifecycle rule — are not seen, and a listing served from memory "+
 		"can miss them for up to %s.", opts.ListFallbackMaxAge)
@@ -535,13 +526,8 @@ func logListFallbackStartup(opts config.Options) {
 			"can reach the admin listener can empty the listing fallback.")
 	}
 	if opts.ListIndexEnabled() {
-		log.Infof("List index on for %s: every %s each scope is listed in full, and a listing neither the object "+
-			"store nor the fallback answers is answered from an inventory at most %s old (up to %d bytes in memory).",
-			strings.Join(opts.ListIndexScopes, ", "), opts.ListIndexInterval, opts.ListIndexMaxAge, opts.ListIndexMaxBytes)
-		if opts.ListIndexMaxAge < opts.ListIndexInterval+opts.ListIndexScanTimeout {
-			log.Warnf("--list-index-max-age (%s) is shorter than --list-index-interval plus --list-index-scan-timeout (%s): "+
-				"a slow crawl can leave a scope without a usable inventory.", opts.ListIndexMaxAge, opts.ListIndexInterval+opts.ListIndexScanTimeout)
-		}
+		log.Infof("List index on for %s: learn complete live listings for up to %s (up to %d bytes in memory). Confirmed PUT and DELETE update the inventory.",
+			strings.Join(opts.ListIndexScopes, ", "), opts.ListIndexMaxAge, opts.ListIndexMaxBytes)
 	}
 }
 

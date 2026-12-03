@@ -224,6 +224,7 @@ func (h *Handler) serveConditionalPutOverPlaintext(w http.ResponseWriter, proxyR
 	}
 	h.finishMutation(&http.Response{StatusCode: http.StatusOK, Header: header}, st)
 	st.mutation.End()
+	h.endResponseListingWrite(st, http.StatusOK, header, proxyReq.ContentLength)
 	for name, values := range header {
 		w.Header()[name] = values
 	}

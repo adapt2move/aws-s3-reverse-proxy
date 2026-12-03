@@ -5,15 +5,14 @@ import "github.com/prometheus/client_golang/prometheus"
 // ListIndexStats is what the list index knows about itself, reported the
 // same way ListFallbackStats is.
 type ListIndexStats struct {
-	Generations   int
-	Entries       int
-	Bytes         int64
-	Capacity      int64
-	DirtyKeys     int
-	Crawls        uint64
-	CrawlFailures uint64
-	Answers       uint64
-	Refusals      uint64
+	Generations int
+	Entries     int
+	Bytes       int64
+	Capacity    int64
+	DirtyKeys   int
+	Learned     uint64
+	Answers     uint64
+	Refusals    uint64
 }
 
 // RegisterListIndexStats publishes the list index's gauges and counters,
@@ -42,13 +41,9 @@ func RegisterListIndexStats(read func() ListIndexStats) {
 			Help: "Keys written through this proxy that the inventories do not reflect yet.",
 		}, func() float64 { return float64(read().DirtyKeys) }),
 		prometheus.NewCounterFunc(prometheus.CounterOpts{
-			Name: "s3proxy_list_index_crawls_total",
-			Help: "Crawls of one scope begun.",
-		}, func() float64 { return float64(read().Crawls) }),
-		prometheus.NewCounterFunc(prometheus.CounterOpts{
-			Name: "s3proxy_list_index_crawl_failures_total",
-			Help: "Crawls that published nothing: failed, refused, malformed or over the memory limit.",
-		}, func() float64 { return float64(read().CrawlFailures) }),
+			Name: "s3proxy_list_index_learned_total",
+			Help: "Complete live listings accepted into the prefix index.",
+		}, func() float64 { return float64(read().Learned) }),
 		prometheus.NewCounterFunc(prometheus.CounterOpts{
 			Name: "s3proxy_list_index_answers_total",
 			Help: "Listing pages answered from an inventory.",

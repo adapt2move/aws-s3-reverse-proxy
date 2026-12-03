@@ -6,8 +6,8 @@ is meant for an outage of the object store — a client that lists before it
 reads keeps working for as long as the objects it reads are in the cache, or
 are not needed.
 
-It is a fallback and nothing else. A listing **always** goes to the object
-store first, and the remembered answer is only used when that request:
+With a positive timeout, a listing goes to the object store first, and the
+remembered answer is only used when that request:
 
   * has not been answered within `--list-fallback-timeout` (`1s`) — the whole
     answer, body included, or
@@ -32,9 +32,13 @@ with how old the answer is, and is logged as a warning with the reason.
 
 A listing nothing was remembered for can still be answered from the
 [list index](list-index.md), when one is configured and covers its prefix: a
-complete inventory of the prefix, crawled in the background. Such a listing is
+complete inventory learned from a live listing of the prefix. Such a listing is
 cut off at the deadline like one with a remembered answer, and carries
 `X-Cache: INDEX`.
+
+With `--list-fallback-timeout=0`, a usable index page answers immediately.
+Other listings still go upstream, with a remembered exact answer available
+on upstream failure.
 
 ## Configuration
 
@@ -44,7 +48,7 @@ fallback holds listings in memory, not objects on disk.
 | Flag (env) | Default | Meaning |
 | --- | --- | --- |
 | `--list-fallback` (`LIST_FALLBACK`) | `false` | remember the last answer to each listing, and serve it when the object store does not answer |
-| `--list-fallback-timeout` (`LIST_FALLBACK_TIMEOUT`) | `1s` | how long a listing with a remembered answer waits for the object store before that answer is served instead |
+| `--list-fallback-timeout` (`LIST_FALLBACK_TIMEOUT`) | `1s` | how long to wait for the object store before answering locally; `0` prefers a usable prefix index |
 | `--list-fallback-max-age` (`LIST_FALLBACK_MAX_AGE`) | `1h` | how old a remembered listing may be and still be served |
 | `--list-fallback-max-bytes` (`LIST_FALLBACK_MAX_BYTES`) | 64 MiB | how much memory remembered listings may occupy |
 | `--list-fallback-refresh-delay` (`LIST_FALLBACK_REFRESH_DELAY`) | `1s` | how long writes under a prefix have to settle before the listings they dropped are listed again in the background; `0s` disables |
@@ -115,10 +119,9 @@ PUT abc/new.csv ──▶ acknowledged ──▶ listing of abc dropped
 
 The refreshed answer is the object store's, and it is captured exactly like a
 client's listing: a write that overlaps it keeps it from being remembered.
-Nothing is ever patched locally to match a write — the proxy cannot know what
-the object store would list (pagination, `delimiter`, `LastModified`, writes
-it did not see), and a listing it assembled itself would be wrong in exactly
-the cases nobody can check during an outage.
+Remembered upstream responses are replaced by new upstream responses. The
+[prefix index](list-index.md) separately updates its inventory after confirmed
+single-object PUTs and DELETEs.
 
 Three bounds keep it cheap, and none of it delays shutdown: closing the proxy
 cancels what is still running. A burst of writes under one prefix costs one

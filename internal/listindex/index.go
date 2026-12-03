@@ -1,49 +1,10 @@
-// Package listindex keeps, in memory, a complete inventory of the keys under a
-// few configured upstream prefixes, so that a listing the object store does
-// not answer can still be answered — including one nobody asked for before
-// the outage began.
-//
-// It complements internal/listcache rather than replacing it. The listing
-// fallback there remembers the object store's exact answer to each listing a
-// client made, which is the most faithful answer there is, but only for that
-// listing: a new sub-folder, or the second page of one, has no remembered
-// answer. The index answers those from an inventory instead — the whole
-// prefix, listed in the background without a delimiter, page after page.
-//
-// Like the listing fallback it is a fallback and never a cache: the proxy
-// asks the object store first, always, and only consults the index when that
-// fails. The rules that make that safe are these:
-//
-//   - A generation — one complete inventory of one scope — is published only
-//     once every page of it has arrived and been checked: in order, under the
-//     scope, from the bucket asked for. A crawl that fails halfway publishes
-//     nothing, and the previous generation stays in use for as long as it is
-//     young enough.
-//   - A generation is as old as the moment its crawl began, and none is used
-//     after MaxAge. That bounds how long a change that did not pass through
-//     this process — another replica, another client, a lifecycle rule — can
-//     be missing from an answer.
-//   - A change that did pass through this process marks its key dirty the
-//     moment the write starts, before it is sent upstream. A page whose key
-//     range contains a dirty key is refused, not served, until a crawl that
-//     began after the write ended has been published. Nothing in a generation
-//     is ever edited to match a write: this process cannot know the object
-//     store's answer, only that it may have changed.
-//   - A dirty mark is kept across generations and released only by time
-//     order, so swapping generations never brings an answer from before a
-//     write back to life.
-//
-// The package knows the shape of a ListObjectsV2 response and nothing about
-// tenants or policy. The proxy hands it upstream prefixes and gets back
-// upstream-shaped documents, which then go through the same tenant rewrite
-// and policy filter as a live answer.
+// Package listindex builds LIST pages from complete live upstream inventories.
+// Coverage expires after a fixed TTL. It does not initiate upstream requests.
 package listindex
 
 import (
-	"context"
 	"errors"
 	"fmt"
-	"net/url"
 	"sort"
 	"strings"
 	"sync"
@@ -77,33 +38,22 @@ func ParseScope(raw string) (Scope, error) {
 	return Scope{Bucket: bucket, Prefix: prefix}, nil
 }
 
-// Fetcher sends one ListObjectsV2 request upstream, for the bucket and with
-// the query given, and returns its status and decoded body.
-type Fetcher func(ctx context.Context, bucket string, query url.Values) (status int, body []byte, err error)
-
 // Options configures an Index.
 type Options struct {
 	Scopes []Scope
 
 	// MaxBytes bounds the memory every published generation occupies
-	// together. A crawl that would exceed it is abandoned, and publishes
+	// together. A listing that would exceed it is abandoned, and publishes
 	// nothing.
 	MaxBytes int64
 
 	// MaxAge is how old a generation may be, counted from the moment its
-	// crawl began, and still be used.
+	// listing began, and still be used.
 	MaxAge time.Duration
-
-	// Interval is the pause between two rounds of crawls. Zero starts no
-	// background crawling at all; Crawl then has to be called.
-	Interval time.Duration
-
-	// ScanTimeout bounds one crawl of one scope.
-	ScanTimeout time.Duration
 
 	// MaxDirtyKeys bounds how many written keys are tracked one by one.
 	// Beyond it, writes that have ended are folded into one mark per scope,
-	// which refuses every answer from that scope until the next crawl.
+	// which refuses every answer from that scope until the next complete listing.
 	MaxDirtyKeys int
 
 	// CursorSecret keys the continuation tokens the index hands out. Every
@@ -112,63 +62,52 @@ type Options struct {
 
 	// Now is the clock, for tests.
 	Now func() time.Time
-
-	// Logf reports crawls that fail. Nil discards.
-	Logf func(format string, args ...any)
 }
 
 // Index is the inventory of every configured scope. It is safe for concurrent
 // use.
 type Index struct {
-	scopes      []Scope
-	maxBytes    int64
-	maxAge      time.Duration
-	interval    time.Duration
-	scanTimeout time.Duration
-	maxDirty    int
-	now         func() time.Time
-	logf        func(format string, args ...any)
-	cursors     *cursorCodec
-
-	fetch  Fetcher
-	cancel context.CancelFunc
-	done   chan struct{}
+	scopes   []Scope
+	maxBytes int64
+	maxAge   time.Duration
+	maxDirty int
+	now      func() time.Time
+	cursors  *cursorCodec
 
 	mu sync.Mutex
-	// seq orders write ends against crawl starts. It only grows.
-	seq  uint64
-	gens map[Scope]*generation
-	// refused scopes remain unavailable through overlapping inventories until
-	// the object store lets us complete a crawl of the refused scope.
-	refused map[Scope]bool
+	// seq orders write ends against listing starts. It only grows.
+	seq   uint64
+	epoch uint64
+	gens  map[Scope]*generation
+	// A refused prefix cannot be answered through a covering inventory
+	// until the refusal expires or a complete live listing confirms it.
+	refused      map[Scope]time.Time
+	blockedUntil time.Time
 	// dirty are the written keys, spelled bucket/key, under some scope.
 	dirty map[string]*mark
 	// horizon is, per scope, the latest end of the writes folded away when
 	// there were too many to track one by one.
 	horizon map[Scope]uint64
-	// crawling is, per scope, the start of the crawl in progress.
-	crawling map[Scope]uint64
-	// epoch changes on Purge, so that a crawl that began before it does not
-	// publish after it.
-	epoch uint64
-
-	crawls        atomic.Uint64
-	crawlFailures atomic.Uint64
-	answers       atomic.Uint64
-	refusals      atomic.Uint64
+	// observing is, per scope, the start of the observation in progress.
+	observing map[Scope]uint64
+	learned   atomic.Uint64
+	answers   atomic.Uint64
+	refusals  atomic.Uint64
 }
 
 // mark is one written key. inflight counts the writes to it that have not
 // ended; ended is the sequence number at which the last one did.
 type mark struct {
-	inflight int
-	ended    uint64
+	inflight  int
+	ended     uint64
+	contested bool
+	change    *confirmedChange
 }
 
-// dirtyFor reports whether the key may have changed since a crawl with this
+// dirtyFor reports whether the key may have changed since a listing with this
 // start began.
 func (m *mark) dirtyFor(startSeq uint64) bool {
-	return m.inflight > 0 || m.ended >= startSeq
+	return m.inflight > 0 || (m.change == nil && m.ended >= startSeq)
 }
 
 // generation is one published inventory of one scope.
@@ -189,6 +128,9 @@ type Entry struct {
 	ETag         string
 	StorageClass string
 	Owner        *Owner
+
+	// optimistic entries have no owner in the PUT response.
+	optimistic bool
 }
 
 // Owner is an object's owner, as fetch-owner reports it.
@@ -197,13 +139,13 @@ type Owner struct {
 	DisplayName string
 }
 
-// New creates an index with no generations. It crawls nothing until Start.
+// New creates an index with no generations.
 func New(opts Options) (*Index, error) {
 	if len(opts.Scopes) == 0 {
 		return nil, errors.New("list index: no scope configured")
 	}
-	if opts.MaxBytes <= 0 || opts.MaxAge <= 0 || opts.ScanTimeout <= 0 {
-		return nil, errors.New("list index: max bytes, max age and scan timeout must be positive")
+	if opts.MaxBytes <= 0 || opts.MaxAge <= 0 {
+		return nil, errors.New("list index: max bytes and max age must be positive")
 	}
 	if len(opts.CursorSecret) == 0 {
 		return nil, errors.New("list index: no cursor secret")
@@ -221,57 +163,20 @@ func New(opts Options) (*Index, error) {
 	if opts.MaxDirtyKeys <= 0 {
 		opts.MaxDirtyKeys = 10000
 	}
-	if opts.Logf == nil {
-		opts.Logf = func(string, ...any) {}
-	}
+
 	return &Index{
-		scopes:      append([]Scope(nil), opts.Scopes...),
-		maxBytes:    opts.MaxBytes,
-		maxAge:      opts.MaxAge,
-		interval:    opts.Interval,
-		scanTimeout: opts.ScanTimeout,
-		maxDirty:    opts.MaxDirtyKeys,
-		now:         opts.Now,
-		logf:        opts.Logf,
-		cursors:     newCursorCodec(opts.CursorSecret),
-		gens:        make(map[Scope]*generation),
-		refused:     make(map[Scope]bool),
-		dirty:       make(map[string]*mark),
-		horizon:     make(map[Scope]uint64),
-		crawling:    make(map[Scope]uint64),
+		scopes:    append([]Scope(nil), opts.Scopes...),
+		maxBytes:  opts.MaxBytes,
+		maxAge:    opts.MaxAge,
+		maxDirty:  opts.MaxDirtyKeys,
+		now:       opts.Now,
+		cursors:   newCursorCodec(opts.CursorSecret),
+		gens:      make(map[Scope]*generation),
+		refused:   make(map[Scope]time.Time),
+		dirty:     make(map[string]*mark),
+		horizon:   make(map[Scope]uint64),
+		observing: make(map[Scope]uint64),
 	}, nil
-}
-
-// Start hands the index the way to reach the object store and, with an
-// Interval, begins crawling every scope in the background: at once, and then
-// Interval after each round has finished.
-func (x *Index) Start(fetch Fetcher) {
-	x.fetch = fetch
-	if x.interval <= 0 {
-		return
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	x.cancel, x.done = cancel, make(chan struct{})
-	go func() {
-		defer close(x.done)
-		for {
-			_ = x.Crawl(ctx)
-			select {
-			case <-ctx.Done():
-				return
-			case <-time.After(x.interval):
-			}
-		}
-	}()
-}
-
-// Close stops background crawling and waits for it.
-func (x *Index) Close() {
-	if x == nil || x.cancel == nil {
-		return
-	}
-	x.cancel()
-	<-x.done
 }
 
 // Covers reports whether a listing of this upstream prefix could be answered
@@ -287,32 +192,42 @@ func (x *Index) Covers(bucket, prefix string) bool {
 	return ok
 }
 
-// generationForLocked finds the youngest usable generation whose scope
-// contains the prefix — the most specific one when scopes nest.
+// generationForLocked finds the newest covering generation. A fresh parent
+// inventory can replace the view of a child affected by a write.
 func (x *Index) generationForLocked(bucket, prefix string) (*generation, bool) {
+	x.expireLocked()
+	if x.now().Before(x.blockedUntil) {
+		return nil, false
+	}
 	for s := range x.refused {
-		if s.Bucket == bucket && (strings.HasPrefix(prefix, s.Prefix) || strings.HasPrefix(s.Prefix, prefix)) {
+		if overlappingScopes(s, Scope{Bucket: bucket, Prefix: prefix}) {
 			return nil, false
 		}
 	}
 	var best *generation
-	for _, s := range x.scopes {
+	for s, g := range x.gens {
 		if s.Bucket != bucket || !strings.HasPrefix(prefix, s.Prefix) {
 			continue
 		}
-		g := x.gens[s]
-		if g == nil {
-			continue
-		}
-		if x.now().Sub(g.started) > x.maxAge {
-			delete(x.gens, s)
-			continue
-		}
-		if best == nil || len(s.Prefix) > len(best.scope.Prefix) {
+		if best == nil || g.startSeq > best.startSeq {
 			best = g
 		}
 	}
 	return best, best != nil
+}
+
+func (x *Index) expireLocked() {
+	now := x.now()
+	for s, g := range x.gens {
+		if now.Sub(g.started) >= x.maxAge {
+			delete(x.gens, s)
+		}
+	}
+	for s, until := range x.refused {
+		if !now.Before(until) {
+			delete(x.refused, s)
+		}
+	}
 }
 
 // inScope reports whether a write key, spelled bucket/key, lies under
@@ -340,13 +255,14 @@ func (x *Index) Claimed(keys []string) {
 			m = &mark{}
 			x.dirty[key] = m
 		}
+		m.contested = m.contested || m.inflight > 0
 		m.inflight++
 	}
 	x.foldLocked()
 }
 
 // Released records that a write to these keys has ended, whatever its
-// outcome: the keys stay dirty until a crawl that begins after this moment
+// outcome: the keys stay dirty until a listing that begins after this moment
 // has been published.
 func (x *Index) Released(keys []string) {
 	x.mu.Lock()
@@ -367,16 +283,21 @@ func (x *Index) Released(keys []string) {
 			m.inflight--
 		}
 		m.ended = x.seq
+		m.change = nil
+		if m.inflight == 0 {
+			m.contested = false
+		}
 	}
 	x.foldLocked()
 }
 
-// Purged forgets every generation and keeps any crawl in progress from
-// publishing. Dirty marks stay: they describe writes, not generations.
+// Purged forgets every generation and keeps any observation in progress from
+// publishing. Dirty marks stay because they describe writes in flight.
 func (x *Index) Purged() {
 	x.mu.Lock()
 	defer x.mu.Unlock()
 	clear(x.gens)
+	clear(x.observing)
 	x.epoch++
 }
 
@@ -404,25 +325,24 @@ func (x *Index) foldLocked() {
 }
 
 // collectLocked drops the dirty marks no generation needs any more: those of
-// writes that ended before every published generation, and every crawl in
+// writes that ended before every published generation, and every observation in
 // progress, of the scopes covering them began.
 func (x *Index) collectLocked() {
 	for key, m := range x.dirty {
-		if m.inflight == 0 && !x.neededLocked(key, m.ended) {
+		if m.inflight == 0 && !x.neededLocked(key, m) {
 			delete(x.dirty, key)
 		}
 	}
 }
 
-func (x *Index) neededLocked(key string, ended uint64) bool {
-	for _, s := range x.scopes {
-		if !strings.HasPrefix(key, s.full()) {
-			continue
-		}
-		if g := x.gens[s]; g != nil && g.startSeq <= ended {
+func (x *Index) neededLocked(key string, m *mark) bool {
+	for s, g := range x.gens {
+		if m.change == nil && g.startSeq <= m.ended && strings.HasPrefix(key, s.full()) {
 			return true
 		}
-		if start := x.crawling[s]; start != 0 && start <= ended {
+	}
+	for s, start := range x.observing {
+		if start <= m.ended && strings.HasPrefix(key, s.full()) {
 			return true
 		}
 	}
@@ -431,27 +351,26 @@ func (x *Index) neededLocked(key string, ended uint64) bool {
 
 // Stats reports what the index holds.
 type Stats struct {
-	Generations   int
-	Entries       int
-	Bytes         int64
-	Capacity      int64
-	DirtyKeys     int
-	Crawls        uint64
-	CrawlFailures uint64
-	Answers       uint64
-	Refusals      uint64
+	Generations int
+	Entries     int
+	Bytes       int64
+	Capacity    int64
+	DirtyKeys   int
+	Learned     uint64
+	Answers     uint64
+	Refusals    uint64
 }
 
 func (x *Index) Stats() Stats {
 	x.mu.Lock()
+	x.expireLocked()
 	s := Stats{Generations: len(x.gens), Capacity: x.maxBytes, DirtyKeys: len(x.dirty)}
 	for _, g := range x.gens {
 		s.Entries += len(g.entries)
 		s.Bytes += g.bytes
 	}
 	x.mu.Unlock()
-	s.Crawls = x.crawls.Load()
-	s.CrawlFailures = x.crawlFailures.Load()
+	s.Learned = x.learned.Load()
 	s.Answers = x.answers.Load()
 	s.Refusals = x.refusals.Load()
 	return s

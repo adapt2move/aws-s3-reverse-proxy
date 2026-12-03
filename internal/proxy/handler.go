@@ -155,8 +155,8 @@ type Config struct {
 	// write is acknowledged. See internal/proxy/listing.go.
 	ListFallback *listcache.Cache
 
-	// ListFallbackTimeout is how long a listing with a remembered answer
-	// waits for the object store before it is given that answer instead.
+	// ListFallbackTimeout is how long to wait for the object store before
+	// answering a listing locally. Zero prefers a usable prefix index.
 	ListFallbackTimeout time.Duration
 
 	// ListFallbackRefreshDelay is how long writes under a prefix have to
@@ -165,11 +165,8 @@ type Config struct {
 	// it again. See listing_refresh.go.
 	ListFallbackRefreshDelay time.Duration
 
-	// ListIndex keeps a complete inventory of a few configured prefixes, to
-	// answer a listing the object store does not answer and the listing
-	// fallback has no remembered answer to. It needs ListFallback, whose
-	// write tracking it follows. Nil — the default — leaves it out. See
-	// listing_index.go.
+	// ListIndex keeps an inventory of configured prefixes for answering
+	// listings. It uses ListFallback's write tracking. Nil disables it.
 	ListIndex *listindex.Index
 
 	// UpstreamSSECKey, when set, is the customer key every object is stored
@@ -263,8 +260,8 @@ func New(cfg Config) (*Handler, error) {
 		// upload — or worse, against a store that does not refuse it.
 		return nil, errors.New("proxy: an upstream SSE-C key requires an https upstream endpoint")
 	}
-	if cfg.ListFallback != nil && cfg.ListFallbackTimeout <= 0 {
-		return nil, errors.New("proxy: a listing fallback needs a positive timeout")
+	if cfg.ListFallback != nil && cfg.ListFallbackTimeout < 0 {
+		return nil, errors.New("proxy: a listing fallback needs a non-negative timeout")
 	}
 	if cfg.ListIndex != nil && cfg.ListFallback == nil {
 		return nil, errors.New("proxy: the list index needs the listing fallback")
@@ -296,9 +293,6 @@ func New(cfg Config) (*Handler, error) {
 		if cfg.ListFallbackRefreshDelay > 0 {
 			h.listingRefresh = newListingRefresher(h, cfg.ListFallbackRefreshDelay)
 		}
-	}
-	if cfg.ListIndex != nil {
-		cfg.ListIndex.Start(h.fetchIndexPage)
 	}
 	h.proxy = &httputil.ReverseProxy{
 		// The request handed to ServeHTTP already carries the absolute
@@ -334,7 +328,6 @@ func (h *Handler) Close() {
 	h.repairs.close()
 	h.listingRefresh.close()
 	h.listingWork.close()
-	h.cfg.ListIndex.Close()
 }
 
 // ListFallback is the listing fallback this handler was configured with, or

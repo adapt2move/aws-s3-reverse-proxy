@@ -408,6 +408,13 @@ const (
 // after an unresolved one would remember whatever the object store lists
 // before the write lands.
 func (w *Write) End(outcome Outcome) []Stale {
+	return w.EndWithConfirmation(outcome, nil)
+}
+
+// EndWithConfirmation lets the caller release the observer's claim with
+// confirmed metadata instead of leaving it dirty. The callback runs under
+// the same lock as Released and must release that claim itself.
+func (w *Write) EndWithConfirmation(outcome Outcome, confirm func(string)) []Stale {
 	if w == nil || w.ended {
 		return nil
 	}
@@ -432,7 +439,11 @@ func (w *Write) End(outcome Outcome) []Stale {
 		return nil
 	}
 	if c.observer != nil {
-		c.observer.Released(w.keys)
+		if outcome == Answered && confirm != nil && len(w.keys) == 1 {
+			confirm(w.keys[0])
+		} else {
+			c.observer.Released(w.keys)
+		}
 	}
 	return stale
 }
