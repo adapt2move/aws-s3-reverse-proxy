@@ -92,6 +92,11 @@ type Options struct {
 	PeerSyncWarmupMaxEntries     int
 	PeerSyncGapPolicy            string
 	PeerSyncUnresolvedHold       time.Duration
+	// List index. Off unless ListIndexScopes names at least one
+	// bucket/prefix; it needs the listing fallback.
+	ListIndexScopes   []string
+	ListIndexMaxBytes int64
+	ListIndexMaxAge   time.Duration
 
 	MaxClockSkew       time.Duration
 	MaxChunkedBodySize int64
@@ -166,7 +171,7 @@ func Parse() Options {
 	// The listing fallback trades consistency for availability during an
 	// outage, so it is never on unless somebody asked for it.
 	kingpin.Flag("list-fallback", "remember the last answer to each listing and serve it when the object store does not answer within --list-fallback-timeout or fails with a server error (env - LIST_FALLBACK)").Envar("LIST_FALLBACK").Default("false").BoolVar(&opts.ListFallback)
-	kingpin.Flag("list-fallback-timeout", "how long a listing with a remembered answer waits for the object store before that answer is served instead (env - LIST_FALLBACK_TIMEOUT)").Envar("LIST_FALLBACK_TIMEOUT").Default("1s").DurationVar(&opts.ListFallbackTimeout)
+	kingpin.Flag("list-fallback-timeout", "how long to wait for the object store before answering a listing locally; 0 prefers a usable prefix index without a live call (env - LIST_FALLBACK_TIMEOUT)").Envar("LIST_FALLBACK_TIMEOUT").Default("1s").DurationVar(&opts.ListFallbackTimeout)
 	kingpin.Flag("list-fallback-max-age", "how old a remembered listing may be and still be served; it bounds how long a write that bypassed this proxy can be missing from one (env - LIST_FALLBACK_MAX_AGE)").Envar("LIST_FALLBACK_MAX_AGE").Default("1h").DurationVar(&opts.ListFallbackMaxAge)
 	kingpin.Flag("list-fallback-max-bytes", "how much memory remembered listings may occupy (env - LIST_FALLBACK_MAX_BYTES)").Envar("LIST_FALLBACK_MAX_BYTES").Default("67108864").Int64Var(&opts.ListFallbackMaxBytes)
 	kingpin.Flag("list-fallback-refresh-delay", "how long writes under a prefix have to settle before the remembered listings they dropped are listed again in the background; 0 leaves them dropped until a client lists them (env - LIST_FALLBACK_REFRESH_DELAY)").Envar("LIST_FALLBACK_REFRESH_DELAY").Default("1s").DurationVar(&opts.ListFallbackRefreshDelay)
@@ -188,6 +193,13 @@ func Parse() Options {
 	kingpin.Flag("peer-sync-warmup-max-entries", "objects, and listings, a starting pod copies from its peer; 0 disables warm-up (env - PEER_SYNC_WARMUP_MAX_ENTRIES)").Envar("PEER_SYNC_WARMUP_MAX_ENTRIES").Default("10000").IntVar(&opts.PeerSyncWarmupMaxEntries)
 	kingpin.Flag("peer-sync-gap-policy", "what to do on learning invalidations from the peer may have been missed: revalidate (serve unconfirmed objects only while the object store cannot be asked) or strict (env - PEER_SYNC_GAP_POLICY)").Envar("PEER_SYNC_GAP_POLICY").Default("revalidate").EnumVar(&opts.PeerSyncGapPolicy, "revalidate", "strict")
 	kingpin.Flag("peer-sync-unresolved-hold", "how long after a write that was never answered its keys are invalidated once more, here and on the peer (env - PEER_SYNC_UNRESOLVED_HOLD)").Envar("PEER_SYNC_UNRESOLVED_HOLD").Default("2m").DurationVar(&opts.PeerSyncUnresolvedHold)
+	// The list index is the listing fallback's second tier, and off unless
+	// a scope is named.
+	kingpin.Flag("list-index-scope", "bucket/prefix under which to learn inventories from complete live listings; repeatable, the prefix is the upstream one, tenant prefix included; requires --list-fallback (env - LIST_INDEX_SCOPES, one per line)").Envar("LIST_INDEX_SCOPES").PlaceHolder("bucket/tenant/").StringsVar(&opts.ListIndexScopes)
+	kingpin.Flag("list-index-max-bytes", "how much memory the list index may occupy, all scopes together (env - LIST_INDEX_MAX_BYTES)").Envar("LIST_INDEX_MAX_BYTES").Default("134217728").Int64Var(&opts.ListIndexMaxBytes)
+	kingpin.Flag("list-index-max-age", "how old an inventory may be, counted from the start of the live listing, and still be answered from (env - LIST_INDEX_MAX_AGE)").Envar("LIST_INDEX_MAX_AGE").Default("24h").DurationVar(&opts.ListIndexMaxAge)
+	kingpin.Flag("list-index-interval", "Deprecated and ignored; the index learns from live listings").Envar("LIST_INDEX_INTERVAL").Hidden().Duration()
+	kingpin.Flag("list-index-scan-timeout", "Deprecated and ignored; the index learns from live listings").Envar("LIST_INDEX_SCAN_TIMEOUT").Hidden().Duration()
 
 	kingpin.Flag("max-clock-skew", "how far X-Amz-Date may be from this clock in either direction (env - MAX_CLOCK_SKEW)").Envar("MAX_CLOCK_SKEW").Default("15m").DurationVar(&opts.MaxClockSkew)
 	kingpin.Flag("max-chunked-body-size", "cap on an aws-chunked body that has to be buffered to recover its checksum trailer (env - MAX_CHUNKED_BODY_SIZE)").Envar("MAX_CHUNKED_BODY_SIZE").Default("67108864").Int64Var(&opts.MaxChunkedBodySize)
@@ -215,6 +227,8 @@ func hostname() string {
 	name, _ := os.Hostname()
 	return name
 }
+// ListIndexEnabled reports whether a list index scope was configured.
+func (o Options) ListIndexEnabled() bool { return len(o.ListIndexScopes) > 0 }
 
 // envOr is the default for a flag that has an older environment variable to
 // stay compatible with.

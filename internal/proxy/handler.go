@@ -24,6 +24,7 @@ import (
 
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/cache"
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/listcache"
+	"github.com/Kriechi/aws-s3-reverse-proxy/internal/listindex"
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/observability"
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/policy"
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/s3"
@@ -154,8 +155,8 @@ type Config struct {
 	// write is acknowledged. See internal/proxy/listing.go.
 	ListFallback *listcache.Cache
 
-	// ListFallbackTimeout is how long a listing with a remembered answer
-	// waits for the object store before it is given that answer instead.
+	// ListFallbackTimeout is how long to wait for the object store before
+	// answering a listing locally. Zero prefers a usable prefix index.
 	ListFallbackTimeout time.Duration
 
 	// ListFallbackRefreshDelay is how long writes under a prefix have to
@@ -163,6 +164,10 @@ type Config struct {
 	// background. Zero leaves a dropped listing dropped until a client lists
 	// it again. See listing_refresh.go.
 	ListFallbackRefreshDelay time.Duration
+
+	// ListIndex keeps an inventory of configured prefixes for answering
+	// listings. It uses ListFallback's write tracking. Nil disables it.
+	ListIndex *listindex.Index
 
 	// UpstreamSSECKey, when set, is the customer key every object is stored
 	// under upstream (SSE-C). The proxy adds it to the object operations
@@ -260,8 +265,11 @@ func New(cfg Config) (*Handler, error) {
 		// upload — or worse, against a store that does not refuse it.
 		return nil, errors.New("proxy: an upstream SSE-C key requires an https upstream endpoint")
 	}
-	if cfg.ListFallback != nil && cfg.ListFallbackTimeout <= 0 {
-		return nil, errors.New("proxy: a listing fallback needs a positive timeout")
+	if cfg.ListFallback != nil && cfg.ListFallbackTimeout < 0 {
+		return nil, errors.New("proxy: a listing fallback needs a non-negative timeout")
+	}
+	if cfg.ListIndex != nil && cfg.ListFallback == nil {
+		return nil, errors.New("proxy: the list index needs the listing fallback")
 	}
 
 	transport := http.DefaultTransport.(*http.Transport).Clone()
@@ -519,6 +527,9 @@ func (h *Handler) prepare(w http.ResponseWriter, r *http.Request, entry *observa
 		if errors.Is(err, s3.ErrUnsupportedOperation) {
 			status, code = http.StatusForbidden, "AccessDenied"
 		}
+		if errors.Is(err, listindex.ErrBadToken) {
+			code = "InvalidArgument"
+		}
 		h.reject(w, entry, status, code, err)
 		return nil, nil, err
 	}
@@ -673,6 +684,12 @@ type requestState struct {
 	// goroutine of its own, hence the atomic.
 	bodyTracked bool
 	bodySent    atomic.Bool
+
+	// indexCursor is the position a continuation token the list index
+	// minted names, and indexToken that token; nil and empty for any other
+	// listing. See openIndexCursor.
+	indexCursor *listindex.Cursor
+	indexToken  string
 }
 
 type requestStateKey struct{}

@@ -36,7 +36,8 @@ the security boundary — not a convenience layer in front of one.
    configured (see [Upstream encryption](#upstream-encryption-sse-c)).
 7. Strip the prefix back out of `ListObjectsV2` and `DeleteObjects` responses.
    With `--list-fallback`, a listing the object store does not answer is
-   answered from the last one it gave (see [Listing fallback](#listing-fallback)).
+   answered from the last one it gave (see [Listing fallback](#listing-fallback)),
+   or with `--list-index-scope` from an inventory of the prefix.
 
 ## Module layout
 
@@ -62,6 +63,8 @@ cmd/aws-s3-reverse-proxy   the process: flags, secrets, listeners, shutdown
                            object store does not answer
     internal/peersync      optional sync of both caches between two pods:
                            invalidations, copies, warm-up
+    internal/listindex     complete key inventories of configured prefixes,
+                           the listing fallback's second tier
 ```
 
 Three seams keep the arrows pointing one way:
@@ -319,7 +322,8 @@ setting them keeps starting, have no effect, and log a warning at startup.
 ### Listing fallback flags
 
 `--list-fallback` and its `--list-fallback-*` tuning flags are described in
-[docs/listing-fallback.md](docs/listing-fallback.md#configuration).
+[docs/listing-fallback.md](docs/listing-fallback.md#configuration), the
+`--list-index-*` flags in [docs/list-index.md](docs/list-index.md#configuration).
 
 ### Peer sync flags
 
@@ -704,13 +708,21 @@ underneath works: [How the cache stores objects](docs/cache-storage.md).
 
 With `--list-fallback`, a listing the object store does not answer within one
 second, or fails with a server error, is answered with the last answer the
-object store gave to it. Listings still always go to the object store first;
+object store gave to it. With a positive timeout listings go to the object store first;
 every write through the proxy drops the remembered listings it affects, and
 refreshes them in the background once writes have settled. It is off by
 default, because writes that bypass this process can be missing from such an
 answer for up to `--list-fallback-max-age`.
 
 Flags, consistency rules and metrics: [docs/listing-fallback.md](docs/listing-fallback.md).
+
+With `--list-index-scope` as well, the proxy keeps a complete inventory of the
+keys under prefixes learned from complete live listings, and
+answers from it the listings the fallback has no answer to — a sub-folder
+nobody listed before the outage, the next page of one. Successful single-object
+PUTs and DELETEs update the inventory without extending its TTL. Set
+`--list-fallback-timeout=0` to serve an available index page before making a
+live request. See [docs/list-index.md](docs/list-index.md).
 
 ## Upstream encryption (SSE-C)
 
@@ -979,6 +991,7 @@ an unbounded label is an unbounded number of time series.
 | `s3proxy_cache_evictions_total`, `s3proxy_cache_evicted_bytes_total` | reclaim, to stay within the size limit |
 | `s3proxy_list_fallback_*` | the listing fallback, see [docs/listing-fallback.md](docs/listing-fallback.md#observability) |
 | `s3proxy_peer_sync_*` | the peer cache sync, see [docs/peer-sync.md](docs/peer-sync.md#observability) |
+| `s3proxy_list_index_*` | the list index, see [docs/list-index.md](docs/list-index.md#observability) |
 
 The cache series appear only when a cache is configured: a deployment without
 one exports nothing rather than a set of zeros that read like an idle cache.
@@ -1000,8 +1013,6 @@ second cost a transfer.
   * `UploadPartCopy`, copies across buckets or of a version, and `CopyObject`
     with `REPLACE` metadata or conditions.
   * Bucket-level administration through the proxy.
-  * Answering listings from a cache while the object store is up. The
-    [listing fallback](#listing-fallback) only answers when it does not.
 
 ## Releases
 

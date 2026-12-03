@@ -25,6 +25,9 @@ func (h *Handler) buildUpstreamRequest(req *http.Request, st *requestState) (*ht
 	proxyURL.Scheme = h.cfg.UpstreamScheme
 	proxyURL.Host = endpoint
 	scopeToTenant(&proxyURL, st.identity.KeyPrefix, st.operation)
+	if err := h.openIndexCursor(&proxyURL, st); err != nil {
+		return nil, err
+	}
 
 	body, payloadHash, err := h.prepareBody(req, st)
 	if err != nil {

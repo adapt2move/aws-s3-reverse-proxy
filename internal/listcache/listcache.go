@@ -67,6 +67,23 @@ type Options struct {
 
 	// Now is the clock, for tests.
 	Now func() time.Time
+
+	// Observer, when set, is told about every write as this cache sees it,
+	// so that something else holding listings — the prefix index — can
+	// treat the same keys as changed for exactly as long. It is called with
+	// the cache's lock held, and must not call back into the cache.
+	Observer WriteObserver
+}
+
+// WriteObserver follows the writes a Cache tracks. Claimed is called when a
+// write claims its keys, before it is sent upstream; Released when the claim
+// ends — for an unresolved write, after UnresolvedHold. A change learned
+// through Invalidate is claimed and released at once. Purged is called when
+// the cache forgets everything.
+type WriteObserver interface {
+	Claimed(keys []string)
+	Released(keys []string)
+	Purged()
 }
 
 // Cache holds the last successful answer to each listing, in memory. It is
@@ -76,6 +93,7 @@ type Cache struct {
 	maxAge   time.Duration
 	hold     time.Duration
 	now      func() time.Time
+	observer WriteObserver
 
 	mu      sync.Mutex
 	entries map[string]*entry
@@ -141,6 +159,7 @@ func New(opts Options) *Cache {
 		maxAge:   opts.MaxAge,
 		hold:     opts.UnresolvedHold,
 		now:      opts.Now,
+		observer: opts.Observer,
 		entries:  make(map[string]*entry),
 		byScope:  make(map[string]map[string]*entry),
 		order:    list.New(),
@@ -376,6 +395,9 @@ func (c *Cache) BeginWrite(keys ...string) *Write {
 		c.writes[key]++
 		c.poisonCapturesLocked(key)
 	}
+	if c.observer != nil {
+		c.observer.Claimed(keys)
+	}
 	return &Write{c: c, keys: keys}
 }
 
@@ -407,6 +429,13 @@ const (
 // after an unresolved one would remember whatever the object store lists
 // before the write lands.
 func (w *Write) End(outcome Outcome) []Stale {
+	return w.EndWithConfirmation(outcome, nil)
+}
+
+// EndWithConfirmation lets the caller release the observer's claim with
+// confirmed metadata instead of leaving it dirty. The callback runs under
+// the same lock as Released and must release that claim itself.
+func (w *Write) EndWithConfirmation(outcome Outcome, confirm func(string)) []Stale {
 	if w == nil || w.ended {
 		return nil
 	}
@@ -430,6 +459,13 @@ func (w *Write) End(outcome Outcome) []Stale {
 		time.AfterFunc(c.hold, func() { c.releaseWrites(keys) })
 		return nil
 	}
+	if c.observer != nil {
+		if outcome == Answered && confirm != nil && len(w.keys) == 1 {
+			confirm(w.keys[0])
+		} else {
+			c.observer.Released(w.keys)
+		}
+	}
 	return stale
 }
 
@@ -441,6 +477,9 @@ func (c *Cache) releaseWrites(keys []string) {
 		if c.writes[key]--; c.writes[key] <= 0 {
 			delete(c.writes, key)
 		}
+	}
+	if c.observer != nil {
+		c.observer.Released(keys)
 	}
 }
 
@@ -455,6 +494,10 @@ func (c *Cache) Invalidate(keys ...string) []Stale {
 	for _, key := range keys {
 		c.poisonCapturesLocked(key)
 		stale = c.invalidateLocked(key, stale)
+	}
+	if c.observer != nil && len(keys) > 0 {
+		c.observer.Claimed(keys)
+		c.observer.Released(keys)
 	}
 	return stale
 }
@@ -471,6 +514,9 @@ func (c *Cache) Purge() error {
 	clear(c.byScope)
 	c.order.Init()
 	c.bytes = 0
+	if c.observer != nil {
+		c.observer.Purged()
+	}
 	return nil
 }
 
