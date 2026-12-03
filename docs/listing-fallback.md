@@ -30,6 +30,12 @@ the fallback.
 A listing answered this way carries `X-Cache: FALLBACK` and an `Age` header
 with how old the answer is, and is logged as a warning with the reason.
 
+A listing nothing was remembered for can still be answered from the
+[list index](list-index.md), when one is configured and covers its prefix: a
+complete inventory of the prefix, crawled in the background. Such a listing is
+cut off at the deadline like one with a remembered answer, and carries
+`X-Cache: INDEX`.
+
 ## Configuration
 
 Off unless `--list-fallback` is set, and independent of `--cache-dir`: the

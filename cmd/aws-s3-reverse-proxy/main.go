@@ -8,6 +8,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"os/signal"
@@ -23,6 +24,7 @@ import (
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/cache"
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/config"
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/listcache"
+	"github.com/Kriechi/aws-s3-reverse-proxy/internal/listindex"
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/observability"
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/policy"
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/proxy"
@@ -121,7 +123,11 @@ func buildProxy(opts config.Options) (*proxy.Handler, *policy.Store, *cache.Cach
 	}
 	store.OnReload = reportReload(store, opts)
 
-	listings, err := buildListFallback(opts)
+	index, err := buildListIndex(opts)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	listings, err := buildListFallback(opts, index)
 	if err != nil {
 		return nil, nil, nil, err
 	}
@@ -165,6 +171,7 @@ func buildProxy(opts config.Options) (*proxy.Handler, *policy.Store, *cache.Cach
 		ListFallback:             listings,
 		ListFallbackTimeout:      opts.ListFallbackTimeout,
 		ListFallbackRefreshDelay: opts.ListFallbackRefreshDelay,
+		ListIndex:                index,
 		UpstreamSSECKey:          opts.UpstreamSSECKey,
 		RepairPlaintext:          opts.UpstreamSSECRepair,
 	})
@@ -220,7 +227,7 @@ func buildCache(opts config.Options) (*cache.Cache, error) {
 // Each bound is required rather than defaulted away: a timeout of zero would
 // answer every listing from memory, and an age of zero would never answer
 // one, and neither is what somebody who turned this on meant.
-func buildListFallback(opts config.Options) (*listcache.Cache, error) {
+func buildListFallback(opts config.Options, index *listindex.Index) (*listcache.Cache, error) {
 	if !opts.ListFallback {
 		return nil, nil
 	}
@@ -234,10 +241,16 @@ func buildListFallback(opts config.Options) (*listcache.Cache, error) {
 	case opts.ListFallbackRefreshDelay < 0:
 		return nil, errors.New("--list-fallback-refresh-delay must not be negative")
 	}
-	listings := listcache.New(listcache.Options{
+	options := listcache.Options{
 		MaxBytes: opts.ListFallbackMaxBytes,
 		MaxAge:   opts.ListFallbackMaxAge,
-	})
+	}
+	if index != nil {
+		// The index treats a key as changed for exactly as long as the
+		// fallback does, by following the same write tracking.
+		options.Observer = index
+	}
+	listings := listcache.New(options)
 	observability.RegisterListFallbackStats(func() observability.ListFallbackStats {
 		s := listings.Stats()
 		return observability.ListFallbackStats{
@@ -251,6 +264,64 @@ func buildListFallback(opts config.Options) (*listcache.Cache, error) {
 		}
 	})
 	return listings, nil
+}
+
+// listIndexMinInterval and listIndexMinScanTimeout keep a misconfigured
+// index from crawling the object store in a tight loop.
+const (
+	listIndexMinInterval    = 10 * time.Second
+	listIndexMinScanTimeout = time.Second
+)
+
+// buildListIndex creates the list index, or returns nil when no scope was
+// configured. It needs the listing fallback, whose write tracking it follows
+// and whose second tier it is.
+func buildListIndex(opts config.Options) (*listindex.Index, error) {
+	if !opts.ListIndexEnabled() {
+		return nil, nil
+	}
+	switch {
+	case !opts.ListFallback:
+		return nil, errors.New("--list-index-scope requires --list-fallback")
+	case opts.ListIndexMaxBytes <= 0:
+		return nil, errors.New("--list-index-max-bytes must be positive")
+	case opts.ListIndexInterval < listIndexMinInterval:
+		return nil, fmt.Errorf("--list-index-interval must be at least %s", listIndexMinInterval)
+	case opts.ListIndexScanTimeout < listIndexMinScanTimeout:
+		return nil, fmt.Errorf("--list-index-scan-timeout must be at least %s", listIndexMinScanTimeout)
+	case opts.ListIndexMaxAge <= opts.ListIndexInterval:
+		return nil, errors.New("--list-index-max-age must be longer than --list-index-interval, or every inventory expires before the next one is taken")
+	}
+	var scopes []listindex.Scope
+	for _, raw := range opts.ListIndexScopes {
+		for _, line := range strings.Split(raw, ",") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			scope, err := listindex.ParseScope(line)
+			if err != nil {
+				return nil, err
+			}
+			scopes = append(scopes, scope)
+		}
+	}
+	index, err := listindex.New(listindex.Options{
+		Scopes:       scopes,
+		MaxBytes:     opts.ListIndexMaxBytes,
+		MaxAge:       opts.ListIndexMaxAge,
+		Interval:     opts.ListIndexInterval,
+		ScanTimeout:  opts.ListIndexScanTimeout,
+		CursorSecret: opts.Pepper,
+		Logf:         func(format string, args ...any) { log.Warnf(format, args...) },
+	})
+	if err != nil {
+		return nil, err
+	}
+	observability.RegisterListIndexStats(func() observability.ListIndexStats {
+		s := index.Stats()
+		return observability.ListIndexStats(s)
+	})
+	return index, nil
 }
 
 // listeners starts every server this process serves on and returns them in
@@ -462,6 +533,15 @@ func logListFallbackStartup(opts config.Options) {
 	if !opts.CacheEnabled() && opts.CachePurgeToken == "" && isListenAddr(opts.HealthListenAddr) {
 		log.Warnf("POST /cache/purge is unauthenticated (CACHE_PURGE_TOKEN is unset): anything that " +
 			"can reach the admin listener can empty the listing fallback.")
+	}
+	if opts.ListIndexEnabled() {
+		log.Infof("List index on for %s: every %s each scope is listed in full, and a listing neither the object "+
+			"store nor the fallback answers is answered from an inventory at most %s old (up to %d bytes in memory).",
+			strings.Join(opts.ListIndexScopes, ", "), opts.ListIndexInterval, opts.ListIndexMaxAge, opts.ListIndexMaxBytes)
+		if opts.ListIndexMaxAge < opts.ListIndexInterval+opts.ListIndexScanTimeout {
+			log.Warnf("--list-index-max-age (%s) is shorter than --list-index-interval plus --list-index-scan-timeout (%s): "+
+				"a slow crawl can leave a scope without a usable inventory.", opts.ListIndexMaxAge, opts.ListIndexInterval+opts.ListIndexScanTimeout)
+		}
 	}
 }
 

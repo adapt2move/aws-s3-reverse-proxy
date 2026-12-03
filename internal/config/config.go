@@ -76,6 +76,14 @@ type Options struct {
 	// listings they dropped are listed again in the background; 0 disables.
 	ListFallbackRefreshDelay time.Duration
 
+	// List index. Off unless ListIndexScopes names at least one
+	// bucket/prefix; it needs the listing fallback.
+	ListIndexScopes      []string
+	ListIndexMaxBytes    int64
+	ListIndexMaxAge      time.Duration
+	ListIndexInterval    time.Duration
+	ListIndexScanTimeout time.Duration
+
 	MaxClockSkew       time.Duration
 	MaxChunkedBodySize int64
 	MaxDeleteBodySize  int64
@@ -150,6 +158,14 @@ func Parse() Options {
 	kingpin.Flag("list-fallback-max-bytes", "how much memory remembered listings may occupy (env - LIST_FALLBACK_MAX_BYTES)").Envar("LIST_FALLBACK_MAX_BYTES").Default("67108864").Int64Var(&opts.ListFallbackMaxBytes)
 	kingpin.Flag("list-fallback-refresh-delay", "how long writes under a prefix have to settle before the remembered listings they dropped are listed again in the background; 0 leaves them dropped until a client lists them (env - LIST_FALLBACK_REFRESH_DELAY)").Envar("LIST_FALLBACK_REFRESH_DELAY").Default("1s").DurationVar(&opts.ListFallbackRefreshDelay)
 
+	// The list index is the listing fallback's second tier, and off unless
+	// a scope is named.
+	kingpin.Flag("list-index-scope", "bucket/prefix to keep a complete key inventory of in memory, for answering listings the object store does not answer and the listing fallback has no answer to; repeatable, the prefix is the upstream one, tenant prefix included; requires --list-fallback (env - LIST_INDEX_SCOPES, one per line)").Envar("LIST_INDEX_SCOPES").PlaceHolder("bucket/tenant/").StringsVar(&opts.ListIndexScopes)
+	kingpin.Flag("list-index-max-bytes", "how much memory the list index may occupy, all scopes together (env - LIST_INDEX_MAX_BYTES)").Envar("LIST_INDEX_MAX_BYTES").Default("134217728").Int64Var(&opts.ListIndexMaxBytes)
+	kingpin.Flag("list-index-max-age", "how old an inventory may be, counted from the start of its crawl, and still be answered from (env - LIST_INDEX_MAX_AGE)").Envar("LIST_INDEX_MAX_AGE").Default("1h").DurationVar(&opts.ListIndexMaxAge)
+	kingpin.Flag("list-index-interval", "pause between two rounds of inventory crawls (env - LIST_INDEX_INTERVAL)").Envar("LIST_INDEX_INTERVAL").Default("5m").DurationVar(&opts.ListIndexInterval)
+	kingpin.Flag("list-index-scan-timeout", "how long one crawl of one scope may take before it is abandoned (env - LIST_INDEX_SCAN_TIMEOUT)").Envar("LIST_INDEX_SCAN_TIMEOUT").Default("10m").DurationVar(&opts.ListIndexScanTimeout)
+
 	kingpin.Flag("max-clock-skew", "how far X-Amz-Date may be from this clock in either direction (env - MAX_CLOCK_SKEW)").Envar("MAX_CLOCK_SKEW").Default("15m").DurationVar(&opts.MaxClockSkew)
 	kingpin.Flag("max-chunked-body-size", "cap on an aws-chunked body that has to be buffered to recover its checksum trailer (env - MAX_CHUNKED_BODY_SIZE)").Envar("MAX_CHUNKED_BODY_SIZE").Default("67108864").Int64Var(&opts.MaxChunkedBodySize)
 	kingpin.Flag("max-delete-body-size", "cap on a DeleteObjects request body (env - MAX_DELETE_BODY_SIZE)").Envar("MAX_DELETE_BODY_SIZE").Default("2097152").Int64Var(&opts.MaxDeleteBodySize)
@@ -169,6 +185,9 @@ func Parse() Options {
 // CacheEnabled reports whether a cache was configured. One flag decides it,
 // so a deployment cannot end up half-configured.
 func (o Options) CacheEnabled() bool { return o.CacheDir != "" }
+
+// ListIndexEnabled reports whether a list index scope was configured.
+func (o Options) ListIndexEnabled() bool { return len(o.ListIndexScopes) > 0 }
 
 // envOr is the default for a flag that has an older environment variable to
 // stay compatible with.
