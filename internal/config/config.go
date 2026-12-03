@@ -76,6 +76,23 @@ type Options struct {
 	// listings they dropped are listed again in the background; 0 disables.
 	ListFallbackRefreshDelay time.Duration
 
+	// Peer cache sync. Off unless PeerSync is set; see internal/peersync.
+	PeerSync                     bool
+	PeerListenAddr               string
+	PeerSyncSelf                 string
+	PeerSyncPeers                []string
+	PeerTLSCertFile              string
+	PeerTLSKeyFile               string
+	PeerTLSCAFile                string
+	PeerSyncQueue                int
+	PeerSyncReplicate            bool
+	PeerSyncReplicateMaxObject   int64
+	PeerSyncReplicateConcurrency int
+	PeerSyncReplicateQueue       int
+	PeerSyncWarmupMaxEntries     int
+	PeerSyncGapPolicy            string
+	PeerSyncUnresolvedHold       time.Duration
+
 	MaxClockSkew       time.Duration
 	MaxChunkedBodySize int64
 	MaxDeleteBodySize  int64
@@ -88,6 +105,10 @@ type Options struct {
 	UpstreamAccessKeyID     string
 	UpstreamSecretAccessKey string
 	Pepper                  []byte
+
+	// PeerSyncToken is the secret every request between peers carries, on
+	// top of their mutual TLS.
+	PeerSyncToken string
 
 	// GlobalAccessKeyID and GlobalSecretAccessKey are the operator's
 	// general-access credential. Both empty — the default — means there is
@@ -150,6 +171,24 @@ func Parse() Options {
 	kingpin.Flag("list-fallback-max-bytes", "how much memory remembered listings may occupy (env - LIST_FALLBACK_MAX_BYTES)").Envar("LIST_FALLBACK_MAX_BYTES").Default("67108864").Int64Var(&opts.ListFallbackMaxBytes)
 	kingpin.Flag("list-fallback-refresh-delay", "how long writes under a prefix have to settle before the remembered listings they dropped are listed again in the background; 0 leaves them dropped until a client lists them (env - LIST_FALLBACK_REFRESH_DELAY)").Envar("LIST_FALLBACK_REFRESH_DELAY").Default("1s").DurationVar(&opts.ListFallbackRefreshDelay)
 
+	// Peer sync. Off unless asked for: it opens a listener that hands out
+	// decrypted objects, if only to holders of the peer certificate and token.
+	kingpin.Flag("peer-sync", "keep the caches of two proxy pods in step: invalidations, and copies of cached objects and listings (env - PEER_SYNC)").Envar("PEER_SYNC").Default("false").BoolVar(&opts.PeerSync)
+	kingpin.Flag("peer-listen-addr", "address:port of the mutual-TLS listener peers sync through (env - PEER_LISTEN_ADDR)").Envar("PEER_LISTEN_ADDR").Default(":8101").StringVar(&opts.PeerListenAddr)
+	kingpin.Flag("peer-sync-self", "this pod's name; a peer URL whose host starts with it is skipped (env - PEER_SYNC_SELF, default the hostname)").Envar("PEER_SYNC_SELF").Default(hostname()).StringVar(&opts.PeerSyncSelf)
+	kingpin.Flag("peer-sync-peers", "https base URLs of the peer listeners, this pod's own may be among them (env - PEER_SYNC_PEERS, comma-separated)").Envar("PEER_SYNC_PEERS").StringsVar(&opts.PeerSyncPeers)
+	kingpin.Flag("peer-tls-cert-file", "certificate this pod presents to peers, as server and as client (env - PEER_TLS_CERT_FILE)").Envar("PEER_TLS_CERT_FILE").StringVar(&opts.PeerTLSCertFile)
+	kingpin.Flag("peer-tls-key-file", "key of --peer-tls-cert-file (env - PEER_TLS_KEY_FILE)").Envar("PEER_TLS_KEY_FILE").StringVar(&opts.PeerTLSKeyFile)
+	kingpin.Flag("peer-tls-ca-file", "CA that issued the peers' certificates (env - PEER_TLS_CA_FILE)").Envar("PEER_TLS_CA_FILE").StringVar(&opts.PeerTLSCAFile)
+	kingpin.Flag("peer-sync-queue", "distinct keys whose invalidation may wait for an unreachable peer; beyond it the peer is told it missed some (env - PEER_SYNC_QUEUE)").Envar("PEER_SYNC_QUEUE").Default("4096").IntVar(&opts.PeerSyncQueue)
+	kingpin.Flag("peer-sync-replicate", "also copy cached objects and remembered listings to the peer, not only invalidations (env - PEER_SYNC_REPLICATE)").Envar("PEER_SYNC_REPLICATE").Default("true").BoolVar(&opts.PeerSyncReplicate)
+	kingpin.Flag("peer-sync-replicate-max-object-size", "largest object copied from the peer (env - PEER_SYNC_REPLICATE_MAX_OBJECT_SIZE)").Envar("PEER_SYNC_REPLICATE_MAX_OBJECT_SIZE").Default("16777216").Int64Var(&opts.PeerSyncReplicateMaxObject)
+	kingpin.Flag("peer-sync-replicate-concurrency", "copies fetched from the peer at once (env - PEER_SYNC_REPLICATE_CONCURRENCY)").Envar("PEER_SYNC_REPLICATE_CONCURRENCY").Default("2").IntVar(&opts.PeerSyncReplicateConcurrency)
+	kingpin.Flag("peer-sync-replicate-queue", "copies that may wait to be announced or fetched; more are dropped (env - PEER_SYNC_REPLICATE_QUEUE)").Envar("PEER_SYNC_REPLICATE_QUEUE").Default("1024").IntVar(&opts.PeerSyncReplicateQueue)
+	kingpin.Flag("peer-sync-warmup-max-entries", "objects, and listings, a starting pod copies from its peer; 0 disables warm-up (env - PEER_SYNC_WARMUP_MAX_ENTRIES)").Envar("PEER_SYNC_WARMUP_MAX_ENTRIES").Default("10000").IntVar(&opts.PeerSyncWarmupMaxEntries)
+	kingpin.Flag("peer-sync-gap-policy", "what to do on learning invalidations from the peer may have been missed: revalidate (serve unconfirmed objects only while the object store cannot be asked) or strict (env - PEER_SYNC_GAP_POLICY)").Envar("PEER_SYNC_GAP_POLICY").Default("revalidate").EnumVar(&opts.PeerSyncGapPolicy, "revalidate", "strict")
+	kingpin.Flag("peer-sync-unresolved-hold", "how long after a write that was never answered its keys are invalidated once more, here and on the peer (env - PEER_SYNC_UNRESOLVED_HOLD)").Envar("PEER_SYNC_UNRESOLVED_HOLD").Default("2m").DurationVar(&opts.PeerSyncUnresolvedHold)
+
 	kingpin.Flag("max-clock-skew", "how far X-Amz-Date may be from this clock in either direction (env - MAX_CLOCK_SKEW)").Envar("MAX_CLOCK_SKEW").Default("15m").DurationVar(&opts.MaxClockSkew)
 	kingpin.Flag("max-chunked-body-size", "cap on an aws-chunked body that has to be buffered to recover its checksum trailer (env - MAX_CHUNKED_BODY_SIZE)").Envar("MAX_CHUNKED_BODY_SIZE").Default("67108864").Int64Var(&opts.MaxChunkedBodySize)
 	kingpin.Flag("max-delete-body-size", "cap on a DeleteObjects request body (env - MAX_DELETE_BODY_SIZE)").Envar("MAX_DELETE_BODY_SIZE").Default("2097152").Int64Var(&opts.MaxDeleteBodySize)
@@ -169,6 +208,13 @@ func Parse() Options {
 // CacheEnabled reports whether a cache was configured. One flag decides it,
 // so a deployment cannot end up half-configured.
 func (o Options) CacheEnabled() bool { return o.CacheDir != "" }
+
+// hostname is this pod's name, which is what a StatefulSet's peers are
+// addressed by.
+func hostname() string {
+	name, _ := os.Hostname()
+	return name
+}
 
 // envOr is the default for a flag that has an older environment variable to
 // stay compatible with.
@@ -192,6 +238,7 @@ const (
 	envUpstreamSSECKey      = "UPSTREAM_SSE_C_KEY"
 	envGlobalAccessKey      = "GLOBAL_ACCESS_KEY_ID"
 	envGlobalSecretKey      = "GLOBAL_SECRET_ACCESS_KEY"
+	envPeerSyncToken        = "PEER_SYNC_TOKEN"
 	minCredentialPepperSize = 16
 )
 
@@ -246,6 +293,13 @@ func LoadSecrets(opts *Options) error {
 
 	if err := loadGlobalAccess(opts); err != nil {
 		return err
+	}
+
+	if opts.PeerSyncToken, err = readSecretEnv(envPeerSyncToken); err != nil {
+		return err
+	}
+	if opts.PeerSync && len(opts.PeerSyncToken) < minCredentialPepperSize {
+		return fmt.Errorf("--peer-sync needs %s (or %s_FILE) of at least %d bytes", envPeerSyncToken, envPeerSyncToken, minCredentialPepperSize)
 	}
 
 	opts.UpstreamSSECKey, err = loadSSECKey()

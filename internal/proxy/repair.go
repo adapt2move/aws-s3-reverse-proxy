@@ -546,6 +546,7 @@ func (r *repairer) rewrite(ctx context.Context, target *url.URL, st *requestStat
 	// that is still streaming the plaintext version must not commit it, and
 	// what was cached from that version has to go. Ending the mutation
 	// without a captured body is exactly that.
+	r.h.peerInvalidate(cacheKeyFor(st))
 	var mutation *cache.Mutation
 	if r.h.cfg.Cache != nil && st.cacheKey != "" {
 		mutation = r.h.cfg.Cache.BeginMutation(st.cacheKey)
@@ -566,6 +567,11 @@ func (r *repairer) rewrite(ctx context.Context, target *url.URL, st *requestStat
 		outcome = listcache.Unresolved
 	}
 	r.h.endListingWrite(listing, outcome)
+	if outcome == listcache.Unresolved {
+		r.h.peerUnresolved(cacheKeyFor(st))
+	} else {
+		r.h.peerInvalidate(cacheKeyFor(st))
+	}
 	if err != nil {
 		return err
 	}
@@ -894,6 +900,7 @@ func (r *repairer) uploadOwner(ctx context.Context, target *url.URL, uploadID st
 // invalidate drops whatever the caches hold for the object a request named,
 // listings that cover it included.
 func (h *Handler) invalidate(st *requestState) {
+	h.peerInvalidate(cacheKeyFor(st))
 	if h.cfg.Cache != nil && st.cacheKey != "" {
 		h.cfg.Cache.Invalidate(st.cacheKey)
 	}

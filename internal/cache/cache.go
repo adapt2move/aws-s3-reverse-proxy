@@ -110,6 +110,18 @@ type Cache struct {
 	stored        atomic.Uint64
 	dropped       atomic.Uint64
 	invalidations atomic.Uint64
+
+	// unverifiedBefore, when set, is a moment before which nothing in the
+	// cache is known to be current: an entry last confirmed earlier is
+	// reported Stale whatever its age. See ExpireAll.
+	unverifiedBefore atomic.Int64
+	// lenient says whether such an entry may still be served when the
+	// object store cannot be asked about it. See Entry.Unverifiable.
+	lenient atomic.Bool
+
+	// onStore is told about every response committed on this process's own
+	// account — not about imports. See SetStoreHook.
+	onStore atomic.Pointer[func(key string)]
 }
 
 // pending is what is happening to one key right now, and is the whole of the
@@ -134,6 +146,13 @@ type pending struct {
 	// a version into the cache that was already out of date when it
 	// arrived, so the write is thrown away instead.
 	poisoned bool
+
+	// gen counts the invalidations of this key while anything watched it,
+	// and tickets counts the watchers. A Ticket remembers gen from before
+	// its request was sent, so a response that left the object store before
+	// an invalidation is recognised however late it arrives. See Watch.
+	gen     uint64
+	tickets int
 }
 
 // New opens or creates a cache in opts.Dir.
@@ -194,6 +213,10 @@ type Entry struct {
 	// how long ago that was.
 	StoredAt time.Time
 	Age      time.Duration
+
+	// unverifiable marks a Stale entry that is young enough and only stale
+	// because of ExpireAll in its lenient form. See Unverifiable.
+	unverifiable bool
 
 	body *filestore.Reader
 }
@@ -264,6 +287,12 @@ func (c *Cache) Get(key string) (*Entry, Result) {
 	if c.maxAge > 0 && entry.Age > c.maxAge {
 		return entry, Stale
 	}
+	if floor := c.unverifiedBefore.Load(); floor > 0 && knownCurrent < floor {
+		// Young enough, but from before a moment after which this process
+		// cannot vouch for anything it holds. See ExpireAll.
+		entry.unverifiable = c.lenient.Load()
+		return entry, Stale
+	}
 	return entry, Hit
 }
 
@@ -281,7 +310,7 @@ func (c *Cache) Get(key string) (*Entry, Result) {
 // rewriting the object. The cache starts empty on every start anyway, so
 // nothing here has to outlive the process.
 func (c *Cache) Refresh(entry *Entry) {
-	if c.maxAge <= 0 || entry == nil || entry.key == "" {
+	if !c.tracksRevalidations() || entry == nil || entry.key == "" {
 		return
 	}
 	now := c.now().UnixNano()
@@ -316,7 +345,7 @@ func (c *Cache) pruneRevalidatedLocked(now int64) {
 // revalidatedAt reports when this exact version of the object was last
 // confirmed current, and zero when the record on file is about another one.
 func (c *Cache) revalidatedAt(key string, storedAt int64) int64 {
-	if c.maxAge <= 0 {
+	if !c.tracksRevalidations() {
 		return 0
 	}
 	c.revalMu.Lock()
@@ -329,7 +358,7 @@ func (c *Cache) revalidatedAt(key string, storedAt int64) int64 {
 }
 
 func (c *Cache) forgetRevalidation(keys ...string) {
-	if c.maxAge <= 0 {
+	if !c.tracksRevalidations() {
 		return
 	}
 	c.revalMu.Lock()
@@ -442,6 +471,13 @@ func (c *Cache) Invalidate(keys ...string) {
 	for _, key := range keys {
 		if p := c.pending[key]; p != nil {
 			p.poisoned = true
+			p.gen++
+			if p.mutating > 0 {
+				// Somebody else changed the object while this process was
+				// writing it, so which version the object store ends up
+				// with is not something an upload's own body can say.
+				p.contested = true
+			}
 		}
 	}
 	c.mu.Unlock()
@@ -459,6 +495,7 @@ func (c *Cache) Purge() error {
 	c.mu.Lock()
 	for _, p := range c.pending {
 		p.poisoned = true
+		p.gen++
 	}
 	c.mu.Unlock()
 	c.revalMu.Lock()
@@ -502,7 +539,7 @@ func (c *Cache) ReleaseFill(key string) {
 // it. The map holds work in flight, never the cache's contents, so it stays
 // as small as the concurrency.
 func (c *Cache) forgetLocked(key string, p *pending) {
-	if p.writers == 0 && p.mutating == 0 && !p.filling {
+	if p.writers == 0 && p.mutating == 0 && !p.filling && p.tickets == 0 {
 		delete(c.pending, key)
 	}
 }

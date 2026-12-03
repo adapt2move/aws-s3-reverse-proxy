@@ -95,6 +95,10 @@ type Cache struct {
 	refreshed     atomic.Uint64
 	dropped       atomic.Uint64
 	invalidations atomic.Uint64
+
+	// onStore is told about every answer remembered on this process's own
+	// account. See SetStoreHook.
+	onStore atomic.Pointer[func(key, scope string)]
 }
 
 type entry struct {
@@ -191,6 +195,9 @@ type Capture struct {
 	// from the listing it refreshes rather than set to now.
 	refresh  bool
 	lastUsed time.Time
+
+	// imported marks an answer copied from a peer, see BeginImport.
+	imported bool
 }
 
 // Begin registers a client's listing that is about to be sent upstream. It
@@ -245,6 +252,16 @@ func (cp *Capture) Overlapped() bool {
 // Commit remembers the object store's answer, unless a write under its scope
 // overlapped it. It reports whether the answer was kept.
 func (cp *Capture) Commit(header http.Header, body []byte) bool {
+	kept := cp.commit(header, body, cp.c.now())
+	if kept && !cp.imported {
+		if fn := cp.c.onStore.Load(); fn != nil {
+			(*fn)(cp.key, cp.scope)
+		}
+	}
+	return kept
+}
+
+func (cp *Capture) commit(header http.Header, body []byte, storedAt time.Time) bool {
 	c := cp.c
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -261,7 +278,7 @@ func (cp *Capture) Commit(header http.Header, body []byte) bool {
 		origin:   cp.origin,
 		header:   header.Clone(),
 		body:     body,
-		storedAt: c.now(),
+		storedAt: storedAt,
 		lastUsed: cp.lastUsed,
 	}
 	e.cost = costOf(e)

@@ -60,6 +60,8 @@ cmd/aws-s3-reverse-proxy   the process: flags, secrets, listeners, shutdown
       internal/filestore   the disk underneath it
     internal/listcache     remembered listings, in memory, for when the
                            object store does not answer
+    internal/peersync      optional sync of both caches between two pods:
+                           invalidations, copies, warm-up
 ```
 
 Three seams keep the arrows pointing one way:
@@ -258,6 +260,7 @@ a mounted secret, which is what a Kubernetes Secret volume gives you.
 | `CACHE_PURGE_TOKEN` | bearer token required by `POST /cache/purge`; unset leaves that endpoint open |
 | `UPSTREAM_SSE_C_KEY` | Base64 of a 32-byte key; when set, every object is encrypted upstream with it (SSE-C) — see [Upstream encryption](#upstream-encryption-sse-c) |
 | `GLOBAL_ACCESS_KEY_ID`, `GLOBAL_SECRET_ACCESS_KEY` | optional credential with unprefixed access to the whole bucket — see [Global access](#global-access). Both or neither; the secret needs at least 16 bytes |
+| `PEER_SYNC_TOKEN` | shared secret between two pods syncing their caches, at least 16 bytes; required with `--peer-sync` — see [docs/peer-sync.md](docs/peer-sync.md) |
 
 Secrets are read once, at startup. A policy reload does not touch them, and
 changing a variable or a mounted file takes effect at the next restart.
@@ -317,6 +320,12 @@ setting them keeps starting, have no effect, and log a warning at startup.
 
 `--list-fallback` and its `--list-fallback-*` tuning flags are described in
 [docs/listing-fallback.md](docs/listing-fallback.md#configuration).
+
+### Peer sync flags
+
+`--peer-sync`, `--peer-listen-addr`, the `--peer-tls-*` files and the
+`--peer-sync-*` tuning flags are described in
+[docs/peer-sync.md](docs/peer-sync.md#configuration).
 
 ### Hot reload
 
@@ -656,8 +665,16 @@ them:
     knowing that a client which writes through the proxy and immediately reads
     back may get the previous version until it expires.
 
-This is not something the proxy can detect or warn about — a replica cannot
-see its siblings — so it is stated here rather than at startup. How to route
+A third way, for exactly two replicas, is **`--peer-sync`**: each pod
+announces its writes to the other, which drops what they changed, and copies
+what the other caches, so that one pod keeps a warm cache when the other fails
+during an object store outage. Nothing waits for the peer, so read-after-write
+across pods holds from the moment the announcement is delivered — milliseconds
+— rather than from the write's acknowledgement. See
+[docs/peer-sync.md](docs/peer-sync.md).
+
+Without it, this is not something the proxy can detect or warn about — a
+replica cannot see its siblings — so it is stated here rather than at startup. How to route
 by key on Kubernetes, and how to purge every replica's cache, is in
 [Running on Kubernetes](docs/kubernetes.md#more-than-one-replica).
 
@@ -961,11 +978,12 @@ an unbounded label is an unbounded number of time series.
 | `s3proxy_cache_invalidations_total` | keys dropped because the object behind them was written |
 | `s3proxy_cache_evictions_total`, `s3proxy_cache_evicted_bytes_total` | reclaim, to stay within the size limit |
 | `s3proxy_list_fallback_*` | the listing fallback, see [docs/listing-fallback.md](docs/listing-fallback.md#observability) |
+| `s3proxy_peer_sync_*` | the peer cache sync, see [docs/peer-sync.md](docs/peer-sync.md#observability) |
 
 The cache series appear only when a cache is configured: a deployment without
 one exports nothing rather than a set of zeros that read like an idle cache.
 Every object **read** also carries an `X-Cache` header — `HIT`, `REVALIDATED`,
-`STALE`, `MISS`, `BYPASS` — so a hit rate is answerable from one request and
+`STALE`, `MISS`, `BYPASS`, and with peer sync `UNVERIFIED` — so a hit rate is answerable from one request and
 not only from a dashboard. Writes and listings carry none: they are not
 lookups, and counting them as one would put every upload in the metric as a
 bypass. `REVALIDATED` against `STALE` is the pair worth

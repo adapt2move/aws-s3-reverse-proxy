@@ -121,6 +121,7 @@ func (h *Handler) beginCaching(st *requestState) {
 	key := cacheKeyFor(st)
 	writes := key != "" && mutatesObject(st.operation.Kind)
 	if writes {
+		h.peerBegin(st, key)
 		h.beginListingWrite(st, key)
 	}
 	if h.cfg.Cache == nil {
@@ -129,6 +130,12 @@ func (h *Handler) beginCaching(st *requestState) {
 	st.cacheKey = key
 	if writes {
 		st.mutation = h.cfg.Cache.BeginMutation(key)
+	}
+	if key != "" && st.operation.Kind == s3.GetObject {
+		// Taken now, before the read is sent, rather than when its answer
+		// arrives: an upload that starts and ends in between would leave no
+		// other trace, and the answer would carry the version it replaced.
+		st.readTicket = h.cfg.Cache.Watch(key)
 	}
 }
 
@@ -154,11 +161,20 @@ func (h *Handler) serveCachedRead(w http.ResponseWriter, r *http.Request, proxyR
 		// which is the common case, since a write through this proxy
 		// invalidates rather than expires — this costs a round trip instead
 		// of transferring the whole object again.
-		if !h.stillCurrent(r, proxyReq, entry, st) {
+		current, answered := h.stillCurrent(r, proxyReq, entry, st)
+		switch {
+		case current:
+			h.cfg.Cache.Refresh(entry)
+			st.cacheResult = string(cache.Revalidated)
+		case !answered && entry.Unverifiable():
+			// Stale only because this process may have missed a peer's
+			// invalidation, and the object store cannot be asked right
+			// now. The deployment chose serving it over failing the read;
+			// see internal/peersync.
+			st.cacheResult = string(cache.Unverified)
+		default:
 			return false
 		}
-		h.cfg.Cache.Refresh(entry)
-		st.cacheResult = string(cache.Revalidated)
 	}
 	if entry.Header.Get(unconfirmedMarker) != "" {
 		// Nobody has confirmed the object behind this entry is encrypted.
@@ -253,10 +269,14 @@ func cacheHeaders(header http.Header) http.Header {
 // ETags are compared by their canonical values: the stored one is normalized,
 // and an upstream that spells them `"'abc'"` must not make every revalidation
 // fail.
-func (h *Handler) stillCurrent(r *http.Request, proxyReq *http.Request, entry *cache.Entry, st *requestState) bool {
+//
+// answered reports whether the object store gave an answer at all, as
+// opposed to failing, timing out or saying it is overloaded: only then does
+// "not current" mean the entry is wrong rather than unconfirmed.
+func (h *Handler) stillCurrent(r *http.Request, proxyReq *http.Request, entry *cache.Entry, st *requestState) (current, answered bool) {
 	cached, cachedWeak := s3.CanonicalETag(entry.ETag())
 	if cached == "" {
-		return false
+		return false, true
 	}
 	ctx, cancel := context.WithTimeout(withRequestState(r.Context(), st), cacheRevalidateTimeout)
 	defer cancel()
@@ -264,26 +284,30 @@ func (h *Handler) stillCurrent(r *http.Request, proxyReq *http.Request, entry *c
 	target.RawQuery = ""
 	req, err := http.NewRequestWithContext(ctx, http.MethodHead, target.String(), nil)
 	if err != nil {
-		return false
+		return false, true
 	}
 	req.Header.Set("X-Amz-Content-Sha256", sigv4.EmptyPayloadSHA256)
 	h.applyCustomerKey(req.Header, s3.HeadObject)
 	if err := h.cfg.UpstreamSigner.Sign(req, h.cfg.UpstreamRegion, time.Now()); err != nil {
-		return false
+		return false, true
 	}
 	resp, err := h.roundTrip(req)
 	if err != nil {
-		return false
+		return false, false
 	}
 	defer func() {
 		_, _ = io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
 	}()
-	if resp.StatusCode != http.StatusOK {
-		return false
+	switch status := resp.StatusCode; {
+	case status == http.StatusOK:
+	case status >= 500, status == http.StatusTooManyRequests, status == http.StatusRequestTimeout:
+		return false, false
+	default:
+		return false, true
 	}
-	current, currentWeak := s3.CanonicalETag(resp.Header.Get("Etag"))
-	return current == cached && currentWeak == cachedWeak
+	etag, weak := s3.CanonicalETag(resp.Header.Get("Etag"))
+	return etag == cached && weak == cachedWeak, true
 }
 
 // cachedModTime is the object's Last-Modified, or the zero time if the
@@ -321,7 +345,7 @@ func (h *Handler) captureRead(resp *http.Response, st *requestState) {
 	if resp.ContentLength < 0 || resp.ContentLength > h.cfg.Cache.MaxObjectSize() {
 		return
 	}
-	writer, err := h.cfg.Cache.Put(st.cacheKey, resp.ContentLength)
+	writer, err := h.cfg.Cache.PutWatched(st.cacheKey, resp.ContentLength, st.readTicket)
 	if err != nil {
 		return
 	}
@@ -375,6 +399,11 @@ func (h *Handler) fillObject(st *requestState, target *url.URL) {
 		return
 	}
 
+	// Before the fetch is sent, for the reason beginCaching takes one for a
+	// client's read.
+	ticket := h.cfg.Cache.Watch(key)
+	defer ticket.Release()
+
 	ctx, cancel := context.WithTimeout(withRequestState(context.Background(), st), cacheFillTimeout)
 	defer cancel()
 	plain := *target
@@ -404,7 +433,7 @@ func (h *Handler) fillObject(st *requestState, target *url.URL) {
 		resp.ContentLength > h.cfg.Cache.MaxObjectSize() || !cache.Storable(resp.Header) {
 		return
 	}
-	writer, err := h.cfg.Cache.Put(key, resp.ContentLength)
+	writer, err := h.cfg.Cache.PutWatched(key, resp.ContentLength, ticket)
 	if err != nil {
 		return
 	}

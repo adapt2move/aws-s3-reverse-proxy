@@ -330,11 +330,18 @@ that leaves three ways to run it:
     query strings differ.
   * **Accept the window**, and choose `CACHE_MAX_AGE` as the longest a client
     may read a stale object after writing through another pod.
+  * **Two pods with `PEER_SYNC`**, as a StatefulSet behind a headless
+    Service. Each pod announces its writes to the other and copies what the
+    other caches, without ever waiting for it, so the window shrinks to the
+    delivery time and the surviving pod has a warm cache when the other fails
+    — a rolling update no longer empties the caches either. It needs its own
+    mutual-TLS certificate and token; see [Peer cache sync](peer-sync.md#on-kubernetes).
 
 A rolling update replaces every pod's cache with an empty one. Expect a burst
 of reads against the object store while the new pods fill up.
 
-**A purge only empties the pod it reaches.** To empty all of them, send it to
+**A purge only empties the pod it reaches**, unless `PEER_SYNC` is on, which
+passes it on to the peer. To empty all of them, send it to
 each pod from somewhere the NetworkPolicy admits:
 
 ```sh

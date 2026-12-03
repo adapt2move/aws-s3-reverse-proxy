@@ -185,6 +185,11 @@ type Config struct {
 	// this proxy always carry it.
 	RepairPlaintext bool
 
+	// Peers is told about every write this handler sends upstream, so that
+	// other proxy pods can drop what it changes from their caches. Nil — the
+	// default — tells nobody. See peer.go.
+	Peers PeerSync
+
 	// rootCAs replaces the system roots for the upstream connection. Tests
 	// set it to trust an httptest TLS server; a deployment uses
 	// SSL_CERT_FILE instead.
@@ -349,6 +354,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		defer st.mutation.End()
 	}
 	defer func() { h.endListingWrite(st.listingWrite, st.listingWriteOutcome(), st.droppedListings...) }()
+	defer h.peerEnd(st)
+	defer st.readTicket.Release()
 
 	if h.serveCachedRead(rec, r, proxyReq, st) {
 		entry.Cache = st.cacheResult
@@ -470,6 +477,9 @@ func (h *Handler) prepare(w http.ResponseWriter, r *http.Request, entry *observa
 	h.beginCaching(st)
 
 	proxyReq, err := h.buildUpstreamRequest(r, st)
+	if op.Kind == s3.DeleteObjects && err == nil {
+		h.peerBegin(st, st.deletedKeys...)
+	}
 	if h.cfg.Cache != nil && op.Kind == s3.DeleteObjects && len(st.deletedKeys) > 0 {
 		// A batch delete's keys only become known while its body is being
 		// authorized, which is why this one claim happens after the request
@@ -487,6 +497,7 @@ func (h *Handler) prepare(w http.ResponseWriter, r *http.Request, entry *observa
 		entry.Allowed = err == nil
 	}
 	if err != nil {
+		st.readTicket.Release()
 		if st.mutation != nil {
 			// Nothing is going upstream, so nothing is going to release
 			// this claim later.
@@ -619,6 +630,16 @@ type requestState struct {
 	// mutation is this request's claim on its key while it writes to the
 	// object store. It is released in ServeHTTP.
 	mutation *cache.Mutation
+
+	// readTicket is taken before an object read is sent upstream, so that
+	// its response is not cached if the key was invalidated in the meantime.
+	// It is released in ServeHTTP. See cache.Watch.
+	readTicket *cache.Ticket
+
+	// peerKeys are the keys this request's write announced to peers, and
+	// peerEnded says the outcome has been announced too. See peer.go.
+	peerKeys  []string
+	peerEnded bool
 
 	// uploadHeader is what the client said about the object it is uploading,
 	// which is what a later read of it should report back.
