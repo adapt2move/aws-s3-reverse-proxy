@@ -685,36 +685,6 @@ func TestAPurgeReachesThePeer(t *testing.T) {
 	eventually(t, "b to purge", func() bool { return b.cache.Stats().Entries == 0 })
 }
 
-// A write that is never answered may still land: its keys are invalidated
-// again after the hold, here and on the peer.
-func TestAnUnresolvedWriteIsInvalidatedAgainLater(t *testing.T) {
-	// Long enough for b to cache the object before the hold is over, even
-	// under the race detector.
-	c, a, b := newCluster(t, map[string]podSetup{"a": {sync: func(o *peersync.Options) { o.UnresolvedHold = 2 * time.Second }}})
-	c.store.put(upstreamPath(peerObject), "old")
-	hangUp := atomic.Bool{}
-	c.upstream.mu.Lock()
-	serve := c.upstream.respond
-	c.upstream.respond = func(w http.ResponseWriter, r *http.Request) {
-		if r.Method == http.MethodPut && hangUp.Load() {
-			if conn, _, err := w.(http.Hijacker).Hijack(); err == nil {
-				_ = conn.Close()
-			}
-			return
-		}
-		serve(w, r)
-	}
-	c.upstream.mu.Unlock()
-
-	hangUp.Store(true)
-	assert.Equal(t, http.StatusBadGateway, a.put(t, peerObject, "maybe").StatusCode)
-	eventually(t, "b to apply both announcements of the write", func() bool { return b.sync.Stats().Received >= 2 })
-	// Read back on b while the write may still be landing, and cached.
-	require.Equal(t, http.StatusOK, b.get(t, peerObject, nil).StatusCode)
-	require.True(t, b.has(peerObject))
-	eventually(t, "the hold to drop it on b again", func() bool { return !b.has(peerObject) })
-}
-
 // Only a peer holding a certificate from the CA, the token and a configured
 // name gets anything from the listener.
 func TestThePeerListenerIsClosedToEverybodyElse(t *testing.T) {

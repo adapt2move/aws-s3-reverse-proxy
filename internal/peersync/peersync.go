@@ -364,10 +364,10 @@ func (s *Syncer) Close(ctx context.Context, drained bool) {
 		s.opts.Listings.SetStoreHook(nil)
 	}
 	s.mu.Lock()
-	pendingDelayed := false
+	pendingDelayed := len(s.delayed) > 0
 	for timer := range s.delayed {
 		if timer.Stop() {
-			pendingDelayed = true
+			s.wg.Done()
 		}
 	}
 	clear(s.delayed)
@@ -403,6 +403,9 @@ func (s *Syncer) Unresolved(keys ...string) {
 	keys = append([]string(nil), keys...)
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.closed.Load() {
+		return
+	}
 	if len(s.delayed) >= maxDelayedInvalidation {
 		// Not invalidating later is missing an invalidation, and the peer
 		// is told so.
@@ -410,10 +413,16 @@ func (s *Syncer) Unresolved(keys ...string) {
 		return
 	}
 	var timer *time.Timer
+	s.wg.Add(1)
 	timer = time.AfterFunc(s.opts.UnresolvedHold, func() {
+		defer s.wg.Done()
+		defer func() {
+			s.mu.Lock()
+			delete(s.delayed, timer)
+			s.mu.Unlock()
+		}()
 		s.mu.Lock()
 		_, live := s.delayed[timer]
-		delete(s.delayed, timer)
 		s.mu.Unlock()
 		if !live || s.closed.Load() {
 			return
