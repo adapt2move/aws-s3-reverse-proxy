@@ -335,7 +335,7 @@ that leaves three ways to run it:
     other caches, without ever waiting for it, so the window shrinks to the
     delivery time and the surviving pod has a warm cache when the other fails
     — a rolling update no longer empties the caches either. It needs its own
-    mutual-TLS certificate and token; see [Peer cache sync](peer-sync.md#on-kubernetes).
+    TLS server certificate and shared token; see [Peer cache sync](peer-sync.md#on-kubernetes).
 
 A rolling update replaces every pod's cache with an empty one. Expect a burst
 of reads against the object store while the new pods fill up.

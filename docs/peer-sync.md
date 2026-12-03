@@ -7,9 +7,9 @@ background. The second half is what it is for: when one pod fails while the
 object store is also unreachable, the remaining pod has a warm cache — objects
 with their headers, ranges of them, and remembered listings — to answer from.
 
-It is off by default. It opens a listener that hands out decrypted objects, if
-only to holders of the peer certificate and token, and it is built for exactly
-two pods.
+It is off by default and supports exactly two pods. Its dedicated listener
+serves decrypted objects over TLS to callers with the shared token and
+configured peer name.
 
 Nothing a client does ever waits for the peer. A write is acknowledged as soon
 as the object store acknowledges it, whether the peer is healthy, slow,
@@ -23,13 +23,15 @@ in `internal/proxy/peer.go`.
 
 ## What travels, and how
 
-Each pod listens on `--peer-listen-addr` (default `:8101`) with mutual TLS 1.3
-and nothing else. Every request also carries a shared token
-(`PEER_SYNC_TOKEN`) and the sender's name, which must be the configured peer.
-There is no plaintext mode: peer traffic carries the plaintext of
-SSE-C-encrypted objects, so `--peer-sync-peers` only takes `https://` URLs,
-and a request without a verified client certificate is refused before
-anything else is looked at.
+Each pod listens on `--peer-listen-addr` (default `:8101`) for gRPC over TLS
+1.3. The client verifies the peer server certificate and hostname. Every RPC
+authenticates the sending pod with the shared token (`PEER_SYNC_TOKEN`) and
+checks its configured peer name. Only `https://` peer addresses are accepted
+because the channel carries decrypted SSE-C object data and the shared token.
+
+Invalidation batches and the warm-up catalog use Protobuf. The catalog streams
+in pages of up to 128 entries with a 64 MiB total encoded size limit. Copies
+send their metadata first, then body chunks of up to 64 KiB.
 
 Two paths, of different priority:
 
@@ -134,7 +136,9 @@ staleness and reading while the object store is down:
     warm cache.
 
 Under either policy, objects still being written into the cache when a gap is
-noticed are thrown away rather than committed. A gap is counted in `s3proxy_peer_sync_gaps_total` and logged.
+noticed are thrown away rather than committed. The local prefix index is cleared
+under either policy because it can answer immediately without checking upstream.
+A gap is counted in `s3proxy_peer_sync_gaps_total` and logged.
 
 Only crashes and long partitions cause gaps; a rolling update does not. The
 window that remains without a gap is the delivery latency: a write
@@ -154,10 +158,10 @@ queued announcements are delivered, or the overflow is a gap.
 | Flag (env) | Default | Meaning |
 | --- | --- | --- |
 | `--peer-sync` (`PEER_SYNC`) | `false` | turn it on; needs `--cache-dir` or `--list-fallback` |
-| `--peer-listen-addr` (`PEER_LISTEN_ADDR`) | `:8101` | the mutual-TLS listener peers sync through |
+| `--peer-listen-addr` (`PEER_LISTEN_ADDR`) | `:8101` | the gRPC listener peers sync through over TLS |
 | `--peer-sync-self` (`PEER_SYNC_SELF`) | the hostname | this pod's name |
 | `--peer-sync-peers` (`PEER_SYNC_PEERS`) | — | `https://` base URLs of both pods' listeners, comma-separated; this pod's own is skipped. A pod's name is the first label of its host, or say it as `name=https://…` |
-| `--peer-tls-cert-file`, `--peer-tls-key-file` (`PEER_TLS_CERT_FILE`, `PEER_TLS_KEY_FILE`) | — | certificate presented as server and as client; reloaded when the files change |
+| `--peer-tls-cert-file`, `--peer-tls-key-file` (`PEER_TLS_CERT_FILE`, `PEER_TLS_KEY_FILE`) | — | server certificate, reloaded when the files change |
 | `--peer-tls-ca-file` (`PEER_TLS_CA_FILE`) | — | CA that issued the peers' certificates |
 | `--peer-sync-queue` (`PEER_SYNC_QUEUE`) | `4096` | distinct keys that may wait to be announced |
 | `--peer-sync-replicate` (`PEER_SYNC_REPLICATE`) | `true` | copy objects and listings, not only invalidations |
@@ -206,14 +210,22 @@ env:
     value: /etc/s3proxy/peer-tls/ca.crt
   - name: PEER_SYNC_TOKEN_FILE
     value: /etc/s3proxy/peer-token/token
+  - name: PEER_SYNC_REPLICATE_CONCURRENCY
+    value: "1"
+  - name: PEER_SYNC_WARMUP_MAX_ENTRIES
+    value: "500"
 ```
 
 `--peer-sync-self` defaults to the hostname, which in a StatefulSet is the pod
 name, and is how each pod finds itself in the shared list. The certificate
-needs both server and client usage and a SAN for each pod's peer address — a
+needs server auth usage and a SAN for each pod's peer address — a
 cert-manager `Certificate` for `*.s3proxy-peers.storage.svc` with
-`usages: [server auth, client auth]`, issued by a CA used for nothing else,
-mounted from its Secret. Rotations are picked up without a restart.
+`usages: [server auth]`, issued by a CA used for nothing else,
+mounted from its Secret. Rotated server certificates are picked up on new
+connections. A change to the trusted CA or shared token requires a restart.
+
+The example uses one parallel copy and at most 500 entries per category for a
+conservative first warm-up.
 
 Let a NetworkPolicy admit port 8101 only from the other proxy pod. Set
 `SHUTDOWN_DELAY` and a `terminationGracePeriodSeconds` long enough that the 3
@@ -247,5 +259,6 @@ An object read served after a gap without confirmation carries
   * **No acknowledgement.** A write is never held until the peer has applied
     its announcement. Read-after-write across pods holds once the
     announcement is delivered, not before.
-  * Copies are pulled one object at a time; a peer with a large cache warms up
-    over minutes, not instantly, and only the most recently used part of it.
+  * Copies share the configured concurrency limit. Warm-up loads the most
+    recently used entries in the background. The copy limits bound count and
+    concurrency. The transfer rate is uncapped.

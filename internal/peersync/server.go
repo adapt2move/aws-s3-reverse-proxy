@@ -1,155 +1,181 @@
 package peersync
 
 import (
-	"encoding/json"
+	"bytes"
+	"context"
+	"crypto/subtle"
 	"io"
-	"net/http"
-	"strconv"
-	"time"
 
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/cache"
+	"github.com/Kriechi/aws-s3-reverse-proxy/internal/peersync/peerpb"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
-// Handler serves the peer listener. It belongs on a listener of its own,
-// served with ServerTLS: it hands out decrypted objects, so it refuses any
-// request that did not arrive over TLS with a verified client certificate, and
-// any that does not carry the shared token and the peer's name.
-func (s *Syncer) Handler() http.Handler {
-	mux := http.NewServeMux()
-	mux.HandleFunc("POST "+pathEvents, s.serveEvents)
-	mux.HandleFunc("GET "+pathObject, s.serveObject)
-	mux.HandleFunc("GET "+pathListing, s.serveListing)
-	mux.HandleFunc("GET "+pathIndex, s.serveIndex)
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.TLS == nil || len(r.TLS.VerifiedChains) == 0 {
-			http.Error(w, "peer requests need mutual TLS\n", http.StatusForbidden)
-			return
-		}
-		if !s.authorized(r) {
-			http.Error(w, "a peer token is required\n", http.StatusUnauthorized)
-			return
-		}
-		if r.Header.Get(headerFrom) != s.peer.name || r.Header.Get(headerBoot) == "" {
-			http.Error(w, "not a configured peer\n", http.StatusForbidden)
-			return
-		}
-		if s.closed.Load() {
-			http.Error(w, "shutting down\n", http.StatusServiceUnavailable)
-			return
-		}
-		mux.ServeHTTP(w, r)
-	})
+const headerToken = "x-peer-token-bin"
+
+// GRPCServer serves the cache on its dedicated TLS listener.
+func (s *Syncer) GRPCServer(options ...grpc.ServerOption) *grpc.Server {
+	options = append(options,
+		grpc.Creds(credentials.NewTLS(s.opts.ServerTLS)),
+		grpc.MaxRecvMsgSize(maxBatchBody),
+		grpc.WaitForHandlers(true),
+		grpc.MaxHeaderListSize(64<<10),
+	)
+	server := grpc.NewServer(options...)
+	peerpb.RegisterCacheSyncServer(server, &peerServer{sync: s})
+	return server
 }
 
-func (s *Syncer) serveEvents(w http.ResponseWriter, r *http.Request) {
-	var b batch
-	if err := json.NewDecoder(io.LimitReader(r.Body, maxBatchBody)).Decode(&b); err != nil {
-		http.Error(w, "unreadable delivery\n", http.StatusBadRequest)
-		return
-	}
-	if len(b.Events) > maxBatchEvents {
-		http.Error(w, "too many events\n", http.StatusRequestEntityTooLarge)
-		return
-	}
-	applied := s.receive(r.Header.Get(headerBoot), b)
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(batchReply{
-		Applied:  applied,
-		Boot:     s.boot,
-		UptimeMs: time.Since(s.started).Milliseconds(),
-	})
+type peerServer struct {
+	peerpb.UnimplementedCacheSyncServer
+	sync *Syncer
 }
 
-// serveObject hands out one cached object: only a fresh one, and only one this
-// pod would serve a client right now.
-func (s *Syncer) serveObject(w http.ResponseWriter, r *http.Request) {
+func (p *peerServer) authenticate(ctx context.Context) (string, error) {
+	md, _ := metadata.FromIncomingContext(ctx)
+	token := md.Get(headerToken)
+	if len(token) != 1 || subtle.ConstantTimeCompare([]byte(token[0]), []byte(p.sync.opts.Token)) != 1 {
+		return "", status.Error(codes.Unauthenticated, "a peer token is required")
+	}
+	from, boot := md.Get(headerFrom), md.Get(headerBoot)
+	if len(from) != 1 || from[0] != p.sync.peer.name || len(boot) != 1 || boot[0] == "" {
+		return "", status.Error(codes.PermissionDenied, "not a configured peer")
+	}
+	if p.sync.closed.Load() {
+		return "", status.Error(codes.Unavailable, "shutting down")
+	}
+	return boot[0], nil
+}
+
+func (p *peerServer) Deliver(ctx context.Context, req *peerpb.Batch) (*peerpb.BatchReply, error) {
+	boot, err := p.authenticate(ctx)
+	if err != nil {
+		return nil, err
+	}
+	if len(req.Events) > maxBatchEvents {
+		return nil, status.Error(codes.ResourceExhausted, "too many events")
+	}
+	return &peerpb.BatchReply{Applied: p.sync.receive(boot, decodeBatch(req))}, nil
+}
+
+func (p *peerServer) GetObject(req *peerpb.CopyRequest, stream grpc.ServerStreamingServer[peerpb.CopyPart]) error {
+	boot, err := p.authenticate(stream.Context())
+	if err != nil {
+		return err
+	}
+	s := p.sync
+	missing := status.Error(codes.NotFound, "object unavailable")
 	if s.opts.Cache == nil {
-		http.NotFound(w, r)
-		return
+		return missing
 	}
-	// The watermark first, then the entry: whatever it says was applied had
-	// already dropped what it invalidated when the entry was opened.
-	applied := s.senderFor(r.Header.Get(headerBoot)).applied.Load()
-	entry, result := s.opts.Cache.Get(r.URL.Query().Get("key"))
+	// Take the watermark before opening the entry, after its invalidations
+	// have already been applied.
+	applied := s.senderFor(boot).applied.Load()
+	entry, result := s.opts.Cache.Get(string(req.Key))
 	if entry == nil {
-		http.NotFound(w, r)
-		return
+		return missing
 	}
 	defer entry.Close()
 	if result != cache.Hit || entry.Size > s.opts.ReplicateMaxObjectSize {
-		http.NotFound(w, r)
-		return
+		return missing
 	}
-	frame, err := encodeFrame(objectMeta{Header: entry.Header, Size: entry.Size, AgeNs: int64(entry.Age), Applied: applied})
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Length", strconv.FormatInt(int64(len(frame))+entry.Size, 10))
-	if _, err := w.Write(frame); err != nil {
-		return
-	}
-	if _, err := io.Copy(w, entry.Body()); err == nil {
-		s.stats.served.Add(1)
-	}
+	return s.sendCopy(stream, &peerpb.CopyMetadata{
+		Header: encodeHeader(entry.Header), Size: entry.Size, AgeNs: int64(entry.Age), Applied: applied,
+	}, entry.Body())
 }
 
-func (s *Syncer) serveListing(w http.ResponseWriter, r *http.Request) {
+func (p *peerServer) GetListing(req *peerpb.CopyRequest, stream grpc.ServerStreamingServer[peerpb.CopyPart]) error {
+	boot, err := p.authenticate(stream.Context())
+	if err != nil {
+		return err
+	}
+	s := p.sync
+	missing := status.Error(codes.NotFound, "listing unavailable")
 	if s.opts.Listings == nil {
-		http.NotFound(w, r)
-		return
+		return missing
 	}
-	applied := s.senderFor(r.Header.Get(headerBoot)).applied.Load()
-	remembered, ok := s.opts.Listings.Peek(r.URL.Query().Get("key"))
-	if !ok || int64(len(remembered.Body)) > s.opts.MaxListingSize {
-		http.NotFound(w, r)
-		return
+	applied := s.senderFor(boot).applied.Load()
+	listing, ok := s.opts.Listings.Peek(string(req.Key))
+	if !ok || int64(len(listing.Body)) > s.opts.MaxListingSize {
+		return missing
 	}
-	frame, err := encodeFrame(listingMeta{
-		Header:  remembered.Header,
-		Scope:   remembered.Scope,
-		Origin:  remembered.Origin,
-		Size:    int64(len(remembered.Body)),
-		AgeNs:   int64(remembered.Age),
-		Applied: applied,
-	})
-	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
-		return
-	}
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Length", strconv.Itoa(len(frame)+len(remembered.Body)))
-	_, _ = w.Write(frame)
-	if _, err := w.Write(remembered.Body); err == nil {
-		s.stats.served.Add(1)
-	}
+	return s.sendCopy(stream, &peerpb.CopyMetadata{
+		Header: encodeHeader(listing.Header), Scope: []byte(listing.Scope), Origin: []byte(listing.Origin),
+		Size: int64(len(listing.Body)), AgeNs: int64(listing.Age), Applied: applied,
+	}, bytes.NewReader(listing.Body))
 }
 
-// serveIndex lists what a starting peer may want to copy, most recently used
-// first.
-func (s *Syncer) serveIndex(w http.ResponseWriter, r *http.Request) {
-	// The asker's limit, not this pod's own warm-up setting.
-	limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
-	if limit <= 0 || limit > maxIndexEntries {
-		limit = maxIndexEntries
+func (s *Syncer) sendCopy(stream grpc.ServerStreamingServer[peerpb.CopyPart], meta *peerpb.CopyMetadata, body io.Reader) error {
+	if proto.Size(meta) > maxMeta {
+		return status.Error(codes.ResourceExhausted, "copy metadata too large")
 	}
-	// Seen as contact: a peer that restarted is noticed before it is handed
-	// anything to copy.
-	s.senderFor(r.Header.Get(headerBoot))
-	var out index
+	if err := stream.Send(&peerpb.CopyPart{Part: &peerpb.CopyPart_Metadata{Metadata: meta}}); err != nil {
+		return err
+	}
+	for remaining := meta.Size; remaining > 0; {
+		chunk := make([]byte, min(copyChunkSize, remaining))
+		if _, err := io.ReadFull(body, chunk); err != nil {
+			return status.Error(codes.Internal, "cached body ended early")
+		}
+		if err := stream.Send(&peerpb.CopyPart{Part: &peerpb.CopyPart_Data{Data: chunk}}); err != nil {
+			return err
+		}
+		remaining -= int64(len(chunk))
+	}
+	s.stats.served.Add(1)
+	return nil
+}
+
+func (p *peerServer) GetIndex(req *peerpb.IndexRequest, stream grpc.ServerStreamingServer[peerpb.IndexPage]) error {
+	boot, err := p.authenticate(stream.Context())
+	if err != nil {
+		return err
+	}
+	s := p.sync
+	limit := int(min(req.Limit, maxIndexEntries))
+	// Treat this as contact, including when the sender just restarted.
+	s.senderFor(boot)
+	page := &peerpb.IndexPage{}
+	bytesSent := 0
+	flush := func() error {
+		size := proto.Size(page)
+		if size == 0 {
+			return nil
+		}
+		bytesSent += size
+		if size > maxBatchBody || bytesSent > maxIndexBody {
+			return status.Error(codes.ResourceExhausted, "warm-up index too large")
+		}
+		err := stream.Send(page)
+		page = &peerpb.IndexPage{}
+		return err
+	}
 	if s.opts.Cache != nil && limit > 0 {
 		for _, k := range s.opts.Cache.Keys(limit) {
 			if k.Size <= s.opts.ReplicateMaxObjectSize {
-				out.Objects = append(out.Objects, indexObject{Key: k.Key, Size: k.Size})
+				page.Objects = append(page.Objects, &peerpb.IndexObject{Key: []byte(k.Key)})
+			}
+			if len(page.Objects) == indexPageEntries {
+				if err := flush(); err != nil {
+					return err
+				}
 			}
 		}
 	}
 	if s.opts.Listings != nil && limit > 0 {
 		for _, k := range s.opts.Listings.Keys(limit) {
-			out.Listings = append(out.Listings, indexListing{Key: k.Key, Scope: k.Scope})
+			page.Listings = append(page.Listings, &peerpb.IndexListing{Key: []byte(k.Key), Scope: []byte(k.Scope)})
+			if len(page.Objects)+len(page.Listings) == indexPageEntries {
+				if err := flush(); err != nil {
+					return err
+				}
+			}
 		}
 	}
-	w.Header().Set("Content-Type", "application/json")
-	_ = json.NewEncoder(w).Encode(out)
+	return flush()
 }

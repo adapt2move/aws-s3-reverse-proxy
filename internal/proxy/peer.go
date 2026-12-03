@@ -85,6 +85,15 @@ func (h *Handler) peerUnresolved(keys ...string) {
 	}
 }
 
+// ForgetListIndex invalidates the local prefix inventory after a peer gap.
+// The index can answer before contacting upstream, so even the revalidate
+// policy cannot keep potentially stale inventories as first-choice answers.
+func (h *Handler) ForgetListIndex() {
+	if h.cfg.ListIndex != nil {
+		h.cfg.ListIndex.Purged()
+	}
+}
+
 // RefreshListings has listings that a peer's write dropped from the fallback
 // asked for again once writes under them settle, like a local write's.
 func (h *Handler) RefreshListings(stale []listcache.Stale) {

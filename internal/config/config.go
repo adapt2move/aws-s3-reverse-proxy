@@ -111,8 +111,7 @@ type Options struct {
 	UpstreamSecretAccessKey string
 	Pepper                  []byte
 
-	// PeerSyncToken is the secret every request between peers carries, on
-	// top of their mutual TLS.
+	// PeerSyncToken authenticates each gRPC request between peers.
 	PeerSyncToken string
 
 	// GlobalAccessKeyID and GlobalSecretAccessKey are the operator's
@@ -177,12 +176,12 @@ func Parse() Options {
 	kingpin.Flag("list-fallback-refresh-delay", "how long writes under a prefix have to settle before the remembered listings they dropped are listed again in the background; 0 leaves them dropped until a client lists them (env - LIST_FALLBACK_REFRESH_DELAY)").Envar("LIST_FALLBACK_REFRESH_DELAY").Default("1s").DurationVar(&opts.ListFallbackRefreshDelay)
 
 	// Peer sync. Off unless asked for: it opens a listener that hands out
-	// decrypted objects, if only to holders of the peer certificate and token.
+	// decrypted objects to callers with the shared token and peer name.
 	kingpin.Flag("peer-sync", "keep the caches of two proxy pods in step: invalidations, and copies of cached objects and listings (env - PEER_SYNC)").Envar("PEER_SYNC").Default("false").BoolVar(&opts.PeerSync)
-	kingpin.Flag("peer-listen-addr", "address:port of the mutual-TLS listener peers sync through (env - PEER_LISTEN_ADDR)").Envar("PEER_LISTEN_ADDR").Default(":8101").StringVar(&opts.PeerListenAddr)
+	kingpin.Flag("peer-listen-addr", "address:port of the TLS gRPC peer listener (env - PEER_LISTEN_ADDR)").Envar("PEER_LISTEN_ADDR").Default(":8101").StringVar(&opts.PeerListenAddr)
 	kingpin.Flag("peer-sync-self", "this pod's name; a peer URL whose host starts with it is skipped (env - PEER_SYNC_SELF, default the hostname)").Envar("PEER_SYNC_SELF").Default(hostname()).StringVar(&opts.PeerSyncSelf)
 	kingpin.Flag("peer-sync-peers", "https base URLs of the peer listeners, this pod's own may be among them (env - PEER_SYNC_PEERS, comma-separated)").Envar("PEER_SYNC_PEERS").StringsVar(&opts.PeerSyncPeers)
-	kingpin.Flag("peer-tls-cert-file", "certificate this pod presents to peers, as server and as client (env - PEER_TLS_CERT_FILE)").Envar("PEER_TLS_CERT_FILE").StringVar(&opts.PeerTLSCertFile)
+	kingpin.Flag("peer-tls-cert-file", "server certificate this pod presents to peers (env - PEER_TLS_CERT_FILE)").Envar("PEER_TLS_CERT_FILE").StringVar(&opts.PeerTLSCertFile)
 	kingpin.Flag("peer-tls-key-file", "key of --peer-tls-cert-file (env - PEER_TLS_KEY_FILE)").Envar("PEER_TLS_KEY_FILE").StringVar(&opts.PeerTLSKeyFile)
 	kingpin.Flag("peer-tls-ca-file", "CA that issued the peers' certificates (env - PEER_TLS_CA_FILE)").Envar("PEER_TLS_CA_FILE").StringVar(&opts.PeerTLSCAFile)
 	kingpin.Flag("peer-sync-queue", "distinct keys whose invalidation may wait for an unreachable peer; beyond it the peer is told it missed some (env - PEER_SYNC_QUEUE)").Envar("PEER_SYNC_QUEUE").Default("4096").IntVar(&opts.PeerSyncQueue)
@@ -227,6 +226,7 @@ func hostname() string {
 	name, _ := os.Hostname()
 	return name
 }
+
 // ListIndexEnabled reports whether a list index scope was configured.
 func (o Options) ListIndexEnabled() bool { return len(o.ListIndexScopes) > 0 }
 

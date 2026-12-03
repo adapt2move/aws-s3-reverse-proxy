@@ -42,7 +42,7 @@ func TestAnUnresolvedWriteIsInvalidatedAgainAfterTheHold(t *testing.T) {
 			mem:     make(map[string]uint64),
 			delayed: make(map[*time.Timer]struct{}),
 		}
-		a.peer = newLink(a, "b", "")
+		a.peer = &link{s: a, wake: make(chan struct{}, 1), invs: make(map[string]uint64)}
 		b := &Syncer{opts: Options{
 			Listings: listcache.New(listcache.Options{MaxBytes: 1024, MaxAge: time.Minute}),
 		}}

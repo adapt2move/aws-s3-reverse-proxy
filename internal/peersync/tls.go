@@ -10,10 +10,8 @@ import (
 	"time"
 )
 
-// LoadTLS builds the mutual TLS configuration of the peer listener and of the
-// requests to it from one certificate and key — every pod presents the same
-// kind of certificate as server and as client — and the CA that issued the
-// peers' certificates.
+// LoadTLS loads the certificate this pod presents as a server and the CA
+// it trusts when connecting to its peer.
 //
 // The certificate and key are read again when their files change, checked at
 // most every certReloadInterval, so a rotation by cert-manager takes effect
@@ -39,15 +37,10 @@ func LoadTLS(certFile, keyFile, caFile string) (server, client *tls.Config, err 
 		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
 			return source.get()
 		},
-		ClientAuth: tls.RequireAndVerifyClientCert,
-		ClientCAs:  pool,
 	}
 	client = &tls.Config{
 		MinVersion: tls.VersionTLS13,
 		RootCAs:    pool,
-		GetClientCertificate: func(*tls.CertificateRequestInfo) (*tls.Certificate, error) {
-			return source.get()
-		},
 	}
 	return server, client, nil
 }

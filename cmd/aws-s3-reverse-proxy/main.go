@@ -65,8 +65,13 @@ func main() {
 	ready.Store(true)
 
 	servers := listeners(opts, handler, objectCache, handler.ListFallback(), peers, &ready)
+	var stopPeerServer func()
 	if peers != nil {
-		servers = append(servers, servePeers(opts, peers))
+		peerServer, err := servePeers(opts, peers)
+		if err != nil {
+			log.WithError(err).Fatal("could not start peer listener")
+		}
+		stopPeerServer = peerServer.Stop
 		peers.Start()
 	}
 
@@ -97,6 +102,7 @@ func main() {
 		closing, cancelClose := context.WithTimeout(context.Background(), peerHandoverTimeout)
 		peers.Close(closing, drained)
 		cancelClose()
+		stopPeerServer()
 	}
 	if objectCache != nil {
 		// After the listeners, so that nothing is still being written into

@@ -1,16 +1,15 @@
 package peersync
 
 import (
-	"bytes"
 	"context"
-	"encoding/json"
-	"fmt"
-	"io"
-	"net/http"
 	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/Kriechi/aws-s3-reverse-proxy/internal/peersync/peerpb"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 )
 
 // link is the outgoing side towards the peer: what is queued for it, and the
@@ -24,8 +23,8 @@ import (
 type link struct {
 	s      *Syncer
 	name   string
-	base   string
-	client *http.Client
+	conn   *grpc.ClientConn
+	client peerpb.CacheSyncClient
 	wake   chan struct{}
 
 	mu    sync.Mutex
@@ -60,22 +59,31 @@ type delivery struct {
 	lostN uint64
 }
 
-func newLink(s *Syncer, name, base string) *link {
-	return &link{
-		s:     s,
-		name:  name,
-		base:  base,
-		wake:  make(chan struct{}, 1),
-		invs:  make(map[string]uint64),
-		hints: make(map[string]*pendingHint),
-		client: &http.Client{Transport: &http.Transport{
-			TLSClientConfig:     s.opts.ClientTLS,
-			ForceAttemptHTTP2:   true,
-			MaxIdleConnsPerHost: 8,
-			IdleConnTimeout:     90 * time.Second,
-		}},
+func newLink(s *Syncer, name, address string) (*link, error) {
+	conn, err := grpc.NewClient("passthrough:///"+address,
+		grpc.WithTransportCredentials(credentials.NewTLS(s.opts.ClientTLS)),
+		grpc.WithPerRPCCredentials(peerIdentity{token: s.opts.Token, name: s.opts.Self, boot: s.boot}),
+		grpc.WithDisableRetry(),
+		grpc.WithNoProxy(),
+	)
+	if err != nil {
+		return nil, err
 	}
+	return &link{
+		s: s, name: name, conn: conn, client: peerpb.NewCacheSyncClient(conn),
+		wake: make(chan struct{}, 1), invs: make(map[string]uint64), hints: make(map[string]*pendingHint),
+	}, nil
 }
+
+type peerIdentity struct {
+	token, name, boot string
+}
+
+func (p peerIdentity) GetRequestMetadata(context.Context, ...string) (map[string]string, error) {
+	return map[string]string{headerToken: p.token, headerFrom: p.name, headerBoot: p.boot}, nil
+}
+
+func (peerIdentity) RequireTransportSecurity() bool { return true }
 
 func (l *link) poke() {
 	select {
@@ -289,31 +297,10 @@ func (l *link) flush(ctx context.Context, goodbye bool) bool {
 }
 
 func (l *link) send(ctx context.Context, b batch) error {
-	body, err := json.Marshal(b)
-	if err != nil {
-		return err
-	}
 	ctx, cancel := context.WithTimeout(ctx, sendTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, l.base+pathEvents, bytes.NewReader(body))
+	reply, err := l.client.Deliver(ctx, b.encode(), grpc.MaxCallSendMsgSize(maxBatchBody))
 	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	l.s.sign(req)
-	resp, err := l.client.Do(req)
-	if err != nil {
-		return err
-	}
-	defer func() {
-		_, _ = io.Copy(io.Discard, resp.Body)
-		_ = resp.Body.Close()
-	}()
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("peersync: %s answered a delivery %d", l.name, resp.StatusCode)
-	}
-	var reply batchReply
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&reply); err != nil {
 		return err
 	}
 	if reply.Applied > l.acked.Load() {
@@ -321,14 +308,4 @@ func (l *link) send(ctx context.Context, b batch) error {
 	}
 	l.s.stats.sent.Add(uint64(len(b.Events)))
 	return nil
-}
-
-// get asks the peer for something, signed like every peer request.
-func (l *link) get(ctx context.Context, path string) (*http.Response, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, l.base+path, nil)
-	if err != nil {
-		return nil, err
-	}
-	l.s.sign(req)
-	return l.client.Do(req)
 }

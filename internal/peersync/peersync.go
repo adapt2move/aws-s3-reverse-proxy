@@ -53,12 +53,11 @@ package peersync
 import (
 	"context"
 	"crypto/rand"
-	"crypto/subtle"
 	"crypto/tls"
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"net/http"
+	"net"
 	"net/url"
 	"strings"
 	"sync"
@@ -99,11 +98,10 @@ type Options struct {
 	// optionally preceded by `name=` when the pod name is not the first
 	// label of its host.
 	Peers []string
-	// Token is the shared secret every peer request carries, on top of the
-	// mutual TLS. At least 16 bytes.
+	// Token authenticates every peer RPC. At least 16 bytes.
 	Token string
-	// ServerTLS and ClientTLS are the mutual TLS configuration of the peer
-	// listener and of the requests to it. See LoadTLS.
+	// ServerTLS and ClientTLS secure the peer listener and verify the peer
+	// server from the client. See LoadTLS.
 	ServerTLS *tls.Config
 	ClientTLS *tls.Config
 
@@ -112,6 +110,8 @@ type Options struct {
 	// OnListingsDropped is handed listings a peer's write dropped, to be
 	// asked for again once writes settle.
 	OnListingsDropped func([]listcache.Stale)
+	// OnGap drops the local prefix index after a possible missed invalidation.
+	OnGap func()
 
 	// QueueLimit is how many distinct keys may wait to be announced to a
 	// peer. Beyond it, they are dropped and the peer is told it missed
@@ -222,7 +222,7 @@ func New(opts Options) (*Syncer, error) {
 	if len(opts.Token) < minTokenLength {
 		return nil, fmt.Errorf("peersync: the peer token must be at least %d bytes", minTokenLength)
 	}
-	if opts.ServerTLS == nil || opts.ClientTLS == nil {
+	if opts.ServerTLS == nil || opts.ClientTLS == nil || opts.ClientTLS.InsecureSkipVerify {
 		return nil, errors.New("peersync: peer traffic needs TLS on both ends")
 	}
 	if opts.Cache == nil && opts.Listings == nil {
@@ -274,7 +274,7 @@ func New(opts Options) (*Syncer, error) {
 			address = raw
 		}
 		u, err := url.Parse(strings.TrimSuffix(address, "/"))
-		if err != nil || u.Host == "" {
+		if err != nil || u.Hostname() == "" || u.User != nil || u.Path != "" || u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
 			return nil, fmt.Errorf("peersync: %q is not a peer URL", raw)
 		}
 		if u.Scheme != "https" {
@@ -286,7 +286,11 @@ func New(opts Options) (*Syncer, error) {
 		if name == opts.Self {
 			continue
 		}
-		peers = append(peers, u.String())
+		port := u.Port()
+		if port == "" {
+			port = "443"
+		}
+		peers = append(peers, net.JoinHostPort(u.Hostname(), port))
 		names = append(names, name)
 	}
 	if len(peers) != 1 {
@@ -307,7 +311,12 @@ func New(opts Options) (*Syncer, error) {
 		ctx:     ctx,
 		cancel:  cancel,
 	}
-	s.peer = newLink(s, names[0], peers[0])
+	var err error
+	s.peer, err = newLink(s, names[0], peers[0])
+	if err != nil {
+		cancel()
+		return nil, err
+	}
 	s.imports = newImporter(s)
 	return s, nil
 }
@@ -374,6 +383,7 @@ func (s *Syncer) Close(ctx context.Context, drained bool) {
 	s.mu.Unlock()
 	s.cancel()
 	s.wg.Wait()
+	defer s.peer.conn.Close()
 	if !s.peer.flush(ctx, drained && !pendingDelayed) {
 		s.opts.Logf("peersync: could not hand everything over to %s before shutting down; it will revalidate", s.peer.name)
 	}
@@ -518,14 +528,13 @@ func (s *Syncer) settledScope(scope string, applied uint64) bool {
 // is gone.
 func (s *Syncer) senderFor(boot string) *sender {
 	s.rmu.Lock()
+	defer s.rmu.Unlock()
 	current := s.sender
 	if current != nil && current.boot == boot {
-		s.rmu.Unlock()
 		return current
 	}
 	next := &sender{boot: boot}
 	s.sender = next
-	s.rmu.Unlock()
 	if current != nil && !current.final {
 		s.gap(fmt.Sprintf("%s restarted without handing over what it had queued", s.peer.name))
 	}
@@ -534,14 +543,17 @@ func (s *Syncer) senderFor(boot string) *sender {
 
 // gap applies the gap policy.
 func (s *Syncer) gap(reason string) {
-	s.stats.gaps.Add(1)
 	s.opts.Logf("peersync: invalidations from %s may have been missed (%s); applying gap policy %q", s.peer.name, reason, s.opts.Gap)
 	if s.opts.Cache != nil {
 		s.opts.Cache.ExpireAll(s.opts.Gap == GapRevalidate)
 	}
+	if s.opts.OnGap != nil {
+		s.opts.OnGap()
+	}
 	if s.opts.Listings != nil && s.opts.Gap == GapStrict {
 		_ = s.opts.Listings.Purge()
 	}
+	s.stats.gaps.Add(1)
 }
 
 // receive applies one delivery from the peer and returns the watermark.
@@ -601,18 +613,6 @@ func (s *Syncer) dropped(stale []listcache.Stale) {
 	}
 }
 
-// sign adds what every peer request carries.
-func (s *Syncer) sign(req *http.Request) {
-	req.Header.Set("Authorization", "Bearer "+s.opts.Token)
-	req.Header.Set(headerFrom, s.opts.Self)
-	req.Header.Set(headerBoot, s.boot)
-}
-
-func (s *Syncer) authorized(r *http.Request) bool {
-	presented, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
-	return ok && subtle.ConstantTimeCompare([]byte(presented), []byte(s.opts.Token)) == 1
-}
-
 // Stats is what the sync has done since it started.
 type Stats struct {
 	Connected       bool
@@ -653,6 +653,3 @@ func (s *Syncer) Stats() Stats {
 		WarmupEntries:   s.stats.warmupEntries.Load(),
 	}
 }
-
-// ServerTLS is the TLS configuration the peer listener must be served with.
-func (s *Syncer) ServerTLS() *tls.Config { return s.opts.ServerTLS }

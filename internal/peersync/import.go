@@ -1,18 +1,20 @@
 package peersync
 
 import (
+	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
-	"net/http"
-	"net/url"
-	"strconv"
 	"sync"
 	"time"
 
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/listcache"
+	"github.com/Kriechi/aws-s3-reverse-proxy/internal/peersync/peerpb"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 // importer copies what the peer announced, in the background.
@@ -151,19 +153,12 @@ func (s *Syncer) importObject(ctx context.Context, key string) error {
 	ticket := c.Watch(key)
 	defer ticket.Release()
 
-	resp, err := s.peer.get(ctx, pathObject+"?key="+url.QueryEscape(key))
+	stream, err := s.peer.client.GetObject(ctx, &peerpb.CopyRequest{Key: []byte(key)}, grpc.MaxCallRecvMsgSize(maxMeta+1024))
 	if err != nil {
 		return err
 	}
-	defer drain(resp)
-	if resp.StatusCode == http.StatusNotFound {
-		return errNotThere
-	}
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("answered %d", resp.StatusCode)
-	}
-	var meta objectMeta
-	if err := readFrame(resp.Body, &meta); err != nil {
+	meta, err := receiveMetadata(stream)
+	if err != nil {
 		return err
 	}
 	if meta.Size < 0 || meta.Size > s.opts.ReplicateMaxObjectSize {
@@ -177,18 +172,14 @@ func (s *Syncer) importObject(ctx context.Context, key string) error {
 		return errSkipped
 	}
 	defer w.Abort()
-	n, err := io.Copy(w, io.LimitReader(resp.Body, meta.Size))
-	if err != nil {
+	if err := receiveBody(stream, w, meta.Size); err != nil {
 		return err
-	}
-	if n != meta.Size {
-		return fmt.Errorf("the copy ended after %d of %d bytes", n, meta.Size)
 	}
 	if ticket.Superseded() {
 		s.stats.superseded.Add(1)
 		return errSkipped
 	}
-	if err := w.Commit(meta.Header); err != nil {
+	if err := w.Commit(decodeHeader(meta.Header)); err != nil {
 		return err
 	}
 	// Commit throws a superseded copy away without an error; checked once
@@ -197,7 +188,7 @@ func (s *Syncer) importObject(ctx context.Context, key string) error {
 		s.stats.superseded.Add(1)
 		return errSkipped
 	}
-	s.stats.importedBytes.Add(uint64(n))
+	s.stats.importedBytes.Add(uint64(meta.Size))
 	return nil
 }
 
@@ -213,36 +204,29 @@ func (s *Syncer) importListing(ctx context.Context, key, scope string) error {
 	}
 	defer capture.Abort()
 
-	resp, err := s.peer.get(ctx, pathListing+"?key="+url.QueryEscape(key))
+	stream, err := s.peer.client.GetListing(ctx, &peerpb.CopyRequest{Key: []byte(key)}, grpc.MaxCallRecvMsgSize(maxMeta+1024))
 	if err != nil {
 		return err
 	}
-	defer drain(resp)
-	if resp.StatusCode == http.StatusNotFound {
-		return errNotThere
-	}
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("answered %d", resp.StatusCode)
-	}
-	var meta listingMeta
-	if err := readFrame(resp.Body, &meta); err != nil {
+	meta, err := receiveMetadata(stream)
+	if err != nil {
 		return err
 	}
-	if meta.Scope != scope || meta.Size < 0 || meta.Size > s.opts.MaxListingSize {
+	if string(meta.Scope) != scope || meta.Size < 0 || meta.Size > s.opts.MaxListingSize {
 		return fmt.Errorf("an unexpected listing copy")
 	}
 	if !s.settledScope(scope, meta.Applied) {
 		return errRejected
 	}
-	body := make([]byte, meta.Size)
-	if _, err := io.ReadFull(resp.Body, body); err != nil {
+	body := bytes.NewBuffer(make([]byte, 0, meta.Size))
+	if err := receiveBody(stream, body, meta.Size); err != nil {
 		return err
 	}
 	if !capture.CommitImported(listcache.Remembered{
-		Scope:  meta.Scope,
-		Origin: meta.Origin,
-		Header: meta.Header,
-		Body:   body,
+		Scope:  scope,
+		Origin: string(meta.Origin),
+		Header: decodeHeader(meta.Header),
+		Body:   body.Bytes(),
 		Age:    time.Duration(meta.AgeNs),
 	}) {
 		s.stats.superseded.Add(1)
@@ -264,13 +248,13 @@ func (s *Syncer) warmup(ctx context.Context) {
 			// Listings first: they are small, and an outage is when they
 			// are served.
 			for _, l := range idx.Listings {
-				if !s.imports.offerWarm(ctx, event{Op: opListing, Key: l.Key, Scope: l.Scope}) {
+				if !s.imports.offerWarm(ctx, event{Op: opListing, Key: string(l.Key), Scope: string(l.Scope)}) {
 					return
 				}
 				s.stats.warmupEntries.Add(1)
 			}
 			for _, o := range idx.Objects {
-				if !s.imports.offerWarm(ctx, event{Op: opObject, Key: o.Key}) {
+				if !s.imports.offerWarm(ctx, event{Op: opObject, Key: string(o.Key)}) {
 					return
 				}
 				s.stats.warmupEntries.Add(1)
@@ -290,23 +274,69 @@ func (s *Syncer) warmup(ctx context.Context) {
 	}
 }
 
-func (s *Syncer) fetchIndex(ctx context.Context) (index, error) {
+func (s *Syncer) fetchIndex(ctx context.Context) (*peerpb.IndexPage, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
-	var idx index
-	resp, err := s.peer.get(ctx, pathIndex+"?limit="+strconv.Itoa(s.opts.WarmupMaxEntries))
+	limit := min(s.opts.WarmupMaxEntries, maxIndexEntries)
+	stream, err := s.peer.client.GetIndex(ctx, &peerpb.IndexRequest{Limit: uint32(limit)})
 	if err != nil {
-		return idx, err
+		return nil, err
 	}
-	defer drain(resp)
-	if resp.StatusCode != http.StatusOK {
-		return idx, fmt.Errorf("answered %d", resp.StatusCode)
+	idx := &peerpb.IndexPage{}
+	size := 0
+	for {
+		page, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			return idx, nil
+		}
+		if err != nil {
+			return nil, err
+		}
+		size += proto.Size(page)
+		if size > maxIndexBody || len(idx.Objects)+len(page.Objects) > limit || len(idx.Listings)+len(page.Listings) > limit {
+			return nil, errors.New("peer exceeded warm-up index limits")
+		}
+		idx.Objects = append(idx.Objects, page.Objects...)
+		idx.Listings = append(idx.Listings, page.Listings...)
 	}
-	err = json.NewDecoder(io.LimitReader(resp.Body, maxIndexBody)).Decode(&idx)
-	return idx, err
 }
 
-func drain(resp *http.Response) {
-	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
-	_ = resp.Body.Close()
+func receiveMetadata(stream grpc.ServerStreamingClient[peerpb.CopyPart]) (*peerpb.CopyMetadata, error) {
+	part, err := stream.Recv()
+	if status.Code(err) == codes.NotFound {
+		return nil, errNotThere
+	}
+	if err != nil {
+		return nil, err
+	}
+	meta := part.GetMetadata()
+	if meta == nil || proto.Size(meta) > maxMeta || meta.AgeNs < 0 {
+		return nil, errors.New("invalid peer copy metadata")
+	}
+	return meta, nil
+}
+
+func receiveBody(stream grpc.ServerStreamingClient[peerpb.CopyPart], w io.Writer, remaining int64) error {
+	for {
+		part, err := stream.Recv()
+		if errors.Is(err, io.EOF) {
+			if remaining == 0 {
+				return nil
+			}
+			return io.ErrUnexpectedEOF
+		}
+		if err != nil {
+			return err
+		}
+		chunk := part.GetData()
+		if len(chunk) == 0 || len(chunk) > copyChunkSize || int64(len(chunk)) > remaining {
+			return errors.New("invalid peer copy chunk")
+		}
+		if n, err := w.Write(chunk); err != nil {
+			return err
+		} else if n != len(chunk) {
+			return io.ErrShortWrite
+		}
+		remaining -= int64(len(chunk))
+	}
 }

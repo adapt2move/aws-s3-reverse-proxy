@@ -2,7 +2,8 @@ package main
 
 import (
 	"errors"
-	"net/http"
+	"google.golang.org/grpc"
+	"net"
 	"sync/atomic"
 	"time"
 
@@ -64,6 +65,7 @@ func buildPeerSync(opts config.Options, handler *proxy.Handler, objectCache *cac
 		Cache:                  objectCache,
 		Listings:               listings,
 		OnListingsDropped:      handler.RefreshListings,
+		OnGap:                  handler.ForgetListIndex,
 		QueueLimit:             opts.PeerSyncQueue,
 		Replicate:              opts.PeerSyncReplicate,
 		ReplicateQueue:         opts.PeerSyncReplicateQueue,
@@ -104,22 +106,20 @@ func buildPeerSync(opts config.Options, handler *proxy.Handler, objectCache *cac
 	return syncer, nil
 }
 
-// servePeers starts the peer listener: mutual TLS, nothing else on it.
-func servePeers(opts config.Options, syncer *peersync.Syncer) *http.Server {
-	server := &http.Server{
-		Addr:              opts.PeerListenAddr,
-		Handler:           syncer.Handler(),
-		TLSConfig:         syncer.ServerTLS(),
-		ReadHeaderTimeout: 10 * time.Second,
-		MaxHeaderBytes:    64 << 10,
+// servePeers starts the dedicated gRPC listener with server TLS.
+func servePeers(opts config.Options, syncer *peersync.Syncer) (*grpc.Server, error) {
+	listener, err := net.Listen("tcp", opts.PeerListenAddr)
+	if err != nil {
+		return nil, err
 	}
+	server := syncer.GRPCServer()
 	go func() {
-		log.Infof("Listening for peer cache sync on %s (mutual TLS)", opts.PeerListenAddr)
-		if err := server.ListenAndServeTLS("", ""); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Infof("Listening for peer cache sync on %s (gRPC over TLS)", opts.PeerListenAddr)
+		if err := server.Serve(listener); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
 			log.WithError(err).Errorf("peer listener on %s stopped", opts.PeerListenAddr)
 		}
 	}()
-	return server
+	return server, nil
 }
 
 func logPeerSyncStartup(opts config.Options) {

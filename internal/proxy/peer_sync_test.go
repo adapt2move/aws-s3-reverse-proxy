@@ -5,7 +5,6 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
-	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -14,6 +13,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -27,17 +27,24 @@ import (
 
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/cache"
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/listcache"
+	"github.com/Kriechi/aws-s3-reverse-proxy/internal/listindex"
 	"github.com/Kriechi/aws-s3-reverse-proxy/internal/peersync"
+	"github.com/Kriechi/aws-s3-reverse-proxy/internal/peersync/peerpb"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/credentials"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/metadata"
+	"google.golang.org/grpc/status"
 )
 
 // Two real handlers, each with its own cache, listing fallback and peer
-// listener, in front of one object store, synced over mutual TLS — the
+// listener, in front of one object store, synced using gRPC over TLS — the
 // deployment internal/peersync is for, minus Kubernetes.
 
 const peerToken = "peer-token-0123456789abcdef"
 
-// pki writes a CA and a certificate it issued for 127.0.0.1, usable as server
-// and as client, and returns the three file paths.
+// pki writes a CA and a server-only certificate it issued for 127.0.0.1.
 func pki(t *testing.T) (certFile, keyFile, caFile string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -66,7 +73,7 @@ func pki(t *testing.T) (certFile, keyFile, caFile string) {
 		NotAfter:     time.Now().Add(time.Hour),
 		IPAddresses:  []net.IP{net.ParseIP("127.0.0.1")},
 		KeyUsage:     x509.KeyUsageDigitalSignature,
-		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth, x509.ExtKeyUsageClientAuth},
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
 	}
 	leafDER, err := x509.CreateCertificate(rand.Reader, leaf, ca, &key.PublicKey, caKey)
 	require.NoError(t, err)
@@ -189,24 +196,39 @@ func (g *gate) hold(path string) chan struct{} {
 	return release
 }
 
-func (g *gate) wrap(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		g.mu.Lock()
-		refused, held := g.refused[r.URL.Path] || g.refused["*"], g.held[r.URL.Path]
-		g.mu.Unlock()
-		if refused {
-			http.Error(w, "refused by the test", http.StatusServiceUnavailable)
-			return
+func (g *gate) wait(ctx context.Context, method string) error {
+	g.mu.Lock()
+	refused, held := g.refused[method] || g.refused["*"], g.held[method]
+	g.mu.Unlock()
+	if refused {
+		return status.Error(codes.Unavailable, "refused by the test")
+	}
+	if held != nil {
+		select {
+		case g.arrived <- method:
+		default:
 		}
-		if held != nil {
-			select {
-			case g.arrived <- r.URL.Path:
-			default:
-			}
-			<-held
+		select {
+		case <-held:
+		case <-ctx.Done():
+			return ctx.Err()
 		}
-		next.ServeHTTP(w, r)
-	})
+	}
+	return nil
+}
+
+func (g *gate) unary(ctx context.Context, req any, info *grpc.UnaryServerInfo, next grpc.UnaryHandler) (any, error) {
+	if err := g.wait(ctx, info.FullMethod); err != nil {
+		return nil, err
+	}
+	return next(ctx, req)
+}
+
+func (g *gate) stream(srv any, stream grpc.ServerStream, info *grpc.StreamServerInfo, next grpc.StreamHandler) error {
+	if err := g.wait(stream.Context(), info.FullMethod); err != nil {
+		return err
+	}
+	return next(srv, stream)
 }
 
 // lateSync is the PeerSync a handler is built with before its syncer exists.
@@ -225,7 +247,7 @@ type pod struct {
 	listings *listcache.Cache
 	sync     *peersync.Syncer
 	gate     *gate
-	server   *http.Server
+	server   *grpc.Server
 	listener net.Listener
 	closed   bool
 }
@@ -311,6 +333,7 @@ func (c *cluster) start(name string, l net.Listener) *pod {
 		Cache:                objectCache,
 		Listings:             listings,
 		OnListingsDropped:    h.RefreshListings,
+		OnGap:                h.ForgetListIndex,
 		Replicate:            true,
 		ReplicateConcurrency: 2,
 		// Off unless a test is about it: a warm-up copies on its own
@@ -328,8 +351,8 @@ func (c *cluster) start(name string, l net.Listener) *pod {
 		forwarder.s.Store(syncer)
 	}
 	p := &pod{name: name, h: h, cache: objectCache, listings: listings, sync: syncer, gate: newGate(), listener: l}
-	p.server = &http.Server{Handler: p.gate.wrap(syncer.Handler()), TLSConfig: syncer.ServerTLS()}
-	go func() { _ = p.server.ServeTLS(l, "", "") }()
+	p.server = syncer.GRPCServer(grpc.UnaryInterceptor(p.gate.unary), grpc.StreamInterceptor(p.gate.stream))
+	go func() { _ = p.server.Serve(l) }()
 	syncer.Start()
 	c.running[name] = p
 	t.Cleanup(func() { p.stop(false) })
@@ -352,10 +375,10 @@ func (p *pod) stop(clean bool) {
 		// expired context delivers nothing.
 		expired, cancelExpired := context.WithCancel(context.Background())
 		cancelExpired()
-		p.server.Close()
+		p.server.Stop()
 		p.sync.Close(expired, false)
 	}
-	p.server.Close()
+	p.server.Stop()
 	p.h.Close()
 	_ = p.cache.Close()
 }
@@ -451,7 +474,7 @@ func TestAWriteThroughOnePodInvalidatesTheOther(t *testing.T) {
 	require.Equal(t, http.StatusOK, list(t, b.h, tenantA, "rw").StatusCode)
 	require.True(t, b.has(peerObject))
 
-	a.gate.refuse("/peer/v1/object", true) // b only learns of the write, it cannot copy yet
+	a.gate.refuse(peerpb.CacheSync_GetObject_FullMethodName, true) // b only learns of the write, it cannot copy yet
 	require.Equal(t, http.StatusOK, a.put(t, peerObject, "new").StatusCode)
 
 	eventually(t, "b to drop the old object", func() bool { return !b.has(peerObject) })
@@ -499,7 +522,7 @@ func TestEveryKindOfWriteReachesThePeer(t *testing.T) {
 func TestADeadOrSlowPeerDoesNotHoldUpWrites(t *testing.T) {
 	c, a, b := newCluster(t, nil)
 	c.store.put(upstreamPath(peerObject), "x")
-	release := b.gate.hold("/peer/v1/events") // b accepts deliveries and never finishes them
+	release := b.gate.hold(peerpb.CacheSync_Deliver_FullMethodName) // b accepts deliveries and never finishes them
 	defer close(release)
 
 	start := time.Now()
@@ -525,9 +548,18 @@ func TestLostAnnouncementsMakeThePeerRevalidate(t *testing.T) {
 			if strict {
 				policy = peersync.GapStrict
 			}
+			const prefix = "untouched/"
+			index, err := listindex.New(listindex.Options{
+				Scopes:   []listindex.Scope{{Bucket: "bucket", Prefix: prefix}},
+				MaxBytes: 1024, MaxAge: time.Minute, CursorSecret: testPepper,
+			})
+			require.NoError(t, err)
+			index.Observe("bucket", url.Values{"list-type": {"2"}, "prefix": {prefix}}).
+				Complete(http.StatusOK, []byte(`<ListBucketResult><Name>bucket</Name><Prefix>untouched/</Prefix><IsTruncated>false</IsTruncated></ListBucketResult>`))
+			require.True(t, index.Covers("bucket", prefix))
 			c, a, b := newCluster(t, map[string]podSetup{
 				"a": {sync: func(o *peersync.Options) { o.QueueLimit = 2 }},
-				"b": {sync: func(o *peersync.Options) { o.Gap = policy }},
+				"b": {cfg: func(cfg *Config) { cfg.ListIndex = index }, sync: func(o *peersync.Options) { o.Gap = policy }},
 			})
 			c.store.put(upstreamPath(peerObject), "kept")
 			require.Equal(t, http.StatusOK, b.get(t, peerObject, nil).StatusCode)
@@ -539,7 +571,7 @@ func TestLostAnnouncementsMakeThePeerRevalidate(t *testing.T) {
 			}
 			eventually(t, "a to drop its queue", func() bool { return a.sync.Stats().Overflows > 0 })
 			b.gate.refuse("*", false)
-			eventually(t, "b to learn of the gap", func() bool { return b.sync.Stats().Gaps > 0 })
+			eventually(t, "b to learn of the gap", func() bool { return b.sync.Stats().Gaps > 0 && !index.Covers("bucket", prefix) })
 
 			// The object store is up: one HEAD confirms the entry.
 			revalidated := b.get(t, peerObject, nil)
@@ -600,23 +632,29 @@ func TestAnUndrainedPodDoesNotAnnounceACleanHandover(t *testing.T) {
 // A pod that starts copies what its peer holds.
 func TestAStartingPodWarmsUpFromItsPeer(t *testing.T) {
 	c, a, _ := newCluster(t, map[string]podSetup{"b": {sync: func(o *peersync.Options) { o.Replicate = false }}})
-	for i := range 5 {
+	const objects = 130 // Spans more than one Protobuf catalog page.
+	multiChunk := strings.Repeat("warm 3 ", 26000)
+	for i := range objects {
 		target := fmt.Sprintf("/bucket/datasets/warm-%d.csv", i)
-		c.store.put(upstreamPath(target), fmt.Sprintf("warm %d", i))
+		body := fmt.Sprintf("warm %d", i)
+		if i == 3 {
+			body = multiChunk
+		}
+		c.store.put(upstreamPath(target), body)
 		require.Equal(t, http.StatusOK, a.get(t, target, nil).StatusCode)
 	}
 	require.Equal(t, http.StatusOK, list(t, a.h, tenantA, "rw").StatusCode)
 
-	c.setups["b"] = podSetup{sync: func(o *peersync.Options) { o.WarmupMaxEntries = 100 }}
+	c.setups["b"] = podSetup{sync: func(o *peersync.Options) { o.WarmupMaxEntries = objects }}
 	c.running["b"].stop(true)
 	b := c.start("b", nil)
 	eventually(t, "b to warm up", func() bool {
-		return b.cache.Stats().Entries == 5 && b.listings.Stats().Entries == 1
+		return b.cache.Stats().Entries == objects && b.listings.Stats().Entries == 1
 	})
 	c.store.set(true)
 	read := b.get(t, "/bucket/datasets/warm-3.csv", nil)
 	assert.Equal(t, "HIT", read.Header.Get("X-Cache"))
-	assert.Equal(t, "warm 3", readBody(t, read))
+	assert.Equal(t, multiChunk, readBody(t, read))
 }
 
 // A copy the peer serves before it has applied a write announced here
@@ -624,7 +662,7 @@ func TestAStartingPodWarmsUpFromItsPeer(t *testing.T) {
 func TestACopyThatPredatesAWriteHereIsRefused(t *testing.T) {
 	c, a, b := newCluster(t, map[string]podSetup{"b": {cfg: func(cfg *Config) { cfg.CacheWrites = false }}})
 	c.store.put(upstreamPath(peerObject), "old")
-	a.gate.refuse("/peer/v1/events", true) // a does not hear about b's write
+	a.gate.refuse(peerpb.CacheSync_Deliver_FullMethodName, true) // a does not hear about b's write
 	require.Equal(t, http.StatusOK, b.put(t, peerObject, "new").StatusCode)
 
 	// a still has the old version to offer, as if it cached it just before
@@ -634,7 +672,7 @@ func TestACopyThatPredatesAWriteHereIsRefused(t *testing.T) {
 	eventually(t, "b to refuse a's copy", func() bool { return b.sync.Stats().ImportsRejected > 0 })
 	assert.False(t, b.has(peerObject))
 
-	a.gate.refuse("/peer/v1/events", false)
+	a.gate.refuse(peerpb.CacheSync_Deliver_FullMethodName, false)
 	eventually(t, "a to apply b's write", func() bool { return !a.has(peerObject) })
 }
 
@@ -646,8 +684,8 @@ func TestACopyOvertakenByAnInvalidationIsThrownAway(t *testing.T) {
 			c, a, b := newCluster(t, map[string]podSetup{"b": {cfg: func(cfg *Config) { cfg.CacheWrites = false }}})
 			c.store.put(upstreamPath(peerObject), "old")
 			// a keeps what it has: nothing b announces reaches it.
-			a.gate.refuse("/peer/v1/events", true)
-			release := a.gate.hold("/peer/v1/object")
+			a.gate.refuse(peerpb.CacheSync_Deliver_FullMethodName, true)
+			release := a.gate.hold(peerpb.CacheSync_GetObject_FullMethodName)
 			require.Equal(t, http.StatusOK, a.get(t, peerObject, nil).StatusCode)
 			<-a.gate.arrived // b asked a for the copy, and waits
 
@@ -685,75 +723,55 @@ func TestAPurgeReachesThePeer(t *testing.T) {
 	eventually(t, "b to purge", func() bool { return b.cache.Stats().Entries == 0 })
 }
 
-// Only a peer holding a certificate from the CA, the token and a configured
-// name gets anything from the listener.
+// A trusted TLS server can be reached without client certificates. Cache
+// access still requires the shared token and the configured sender name.
 func TestThePeerListenerIsClosedToEverybodyElse(t *testing.T) {
-	c, a, b := newCluster(t, nil)
+	c, a, _ := newCluster(t, nil)
 	c.store.put(upstreamPath(peerObject), "secret plaintext")
 	require.Equal(t, http.StatusOK, a.get(t, peerObject, nil).StatusCode)
-	url := "https://" + c.addrs["a"] + "/peer/v1/object?key=" + peerKey(peerObject)
-
 	_, clientTLS, err := peersync.LoadTLS(c.certFile, c.keyFile, c.caFile)
 	require.NoError(t, err)
-	ask := func(cfg *tls.Config, header http.Header) (int, error) {
-		client := &http.Client{Transport: &http.Transport{TLSClientConfig: cfg}, Timeout: 2 * time.Second}
-		req, _ := http.NewRequest(http.MethodGet, url, nil)
-		req.Header = header
-		resp, err := client.Do(req)
-		if err != nil {
-			return 0, err
-		}
-		defer resp.Body.Close()
-		body, _ := io.ReadAll(resp.Body)
-		assert.NotContains(t, string(body), "secret plaintext")
-		return resp.StatusCode, nil
+
+	untrustedTLS := clientTLS.Clone()
+	untrustedTLS.RootCAs = x509.NewCertPool()
+	for _, tc := range []struct {
+		name, peer, token string
+		transport         credentials.TransportCredentials
+		want              codes.Code
+	}{
+		{"trusted TLS and signed request", "b", peerToken, credentials.NewTLS(clientTLS), codes.OK},
+		{"missing secret", "b", "", credentials.NewTLS(clientTLS), codes.Unauthenticated},
+		{"wrong secret", "b", "not-the-peer-token-at-all", credentials.NewTLS(clientTLS), codes.Unauthenticated},
+		{"unknown peer", "c", peerToken, credentials.NewTLS(clientTLS), codes.PermissionDenied},
+		{"untrusted server", "b", peerToken, credentials.NewTLS(untrustedTLS), codes.Unavailable},
+		{"cleartext", "b", "", insecure.NewCredentials(), codes.Unavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn, err := grpc.NewClient(c.addrs["a"], grpc.WithTransportCredentials(tc.transport))
+			require.NoError(t, err)
+			defer conn.Close()
+			ctx, cancel := context.WithTimeout(t.Context(), 2*time.Second)
+			defer cancel()
+			ctx = metadata.AppendToOutgoingContext(ctx, "x-peer-from", tc.peer, "x-peer-boot", "test")
+			if tc.token != "" {
+				ctx = metadata.AppendToOutgoingContext(ctx, "x-peer-token-bin", tc.token)
+			}
+			// The index proves access without changing which entries are copied.
+			stream, err := peerpb.NewCacheSyncClient(conn).GetIndex(ctx, &peerpb.IndexRequest{Limit: 10})
+			var index *peerpb.IndexPage
+			if err == nil {
+				index, err = stream.Recv()
+			}
+			require.Equal(t, tc.want, status.Code(err), "%v", err)
+			if tc.want != codes.OK {
+				require.Nil(t, index)
+				return
+			}
+			require.Len(t, index.Objects, 1)
+			require.Equal(t, peerKey(peerObject), string(index.Objects[0].Key))
+		})
 	}
-	signed := http.Header{"Authorization": {"Bearer " + peerToken}, "X-Peer-From": {"b"}, "X-Peer-Boot": {"x"}}
-
-	noCert := &tls.Config{RootCAs: clientTLS.RootCAs, MinVersion: tls.VersionTLS13}
-	_, err = ask(noCert, signed)
-	assert.Error(t, err, "without a client certificate there is no connection")
-
-	status, err := ask(clientTLS, http.Header{"X-Peer-From": {"b"}, "X-Peer-Boot": {"x"}})
-	require.NoError(t, err)
-	assert.Equal(t, http.StatusUnauthorized, status, "without the token")
-
-	wrongToken := signed.Clone()
-	wrongToken.Set("Authorization", "Bearer not-the-peer-token-at-all")
-	status, err = ask(clientTLS, wrongToken)
-	require.NoError(t, err)
-	assert.Equal(t, http.StatusUnauthorized, status)
-
-	stranger := signed.Clone()
-	stranger.Set("X-Peer-From", "c")
-	status, err = ask(clientTLS, stranger)
-	require.NoError(t, err)
-	assert.Equal(t, http.StatusForbidden, status, "not a configured peer")
-
-	plain := &http.Server{Handler: a.sync.Handler()}
-	rec := doPlain(t, plain.Handler, url, signed)
-	assert.Equal(t, http.StatusForbidden, rec, "never over plain HTTP")
-	_ = b
 }
-
-func doPlain(t *testing.T, h http.Handler, target string, header http.Header) int {
-	t.Helper()
-	req, err := http.NewRequest(http.MethodGet, target, nil)
-	require.NoError(t, err)
-	req.Header = header
-	rec := &statusOnly{header: http.Header{}}
-	h.ServeHTTP(rec, req)
-	return rec.status
-}
-
-type statusOnly struct {
-	header http.Header
-	status int
-}
-
-func (s *statusOnly) Header() http.Header         { return s.header }
-func (s *statusOnly) Write(p []byte) (int, error) { return len(p), nil }
-func (s *statusOnly) WriteHeader(status int)      { s.status = status }
 
 // Peer sync refuses to start without TLS and a token, and with plain http.
 func TestPeerSyncRefusesAnInsecureConfiguration(t *testing.T) {
@@ -765,8 +783,9 @@ func TestPeerSyncRefusesAnInsecureConfiguration(t *testing.T) {
 	defer objectCache.Close()
 	base := peersync.Options{Self: "a", Peers: []string{"b=https://127.0.0.1:1"}, Token: peerToken,
 		ServerTLS: serverTLS, ClientTLS: clientTLS, Cache: objectCache}
-	_, err = peersync.New(base)
+	syncer, err := peersync.New(base)
 	require.NoError(t, err)
+	defer syncer.Close(t.Context(), false)
 
 	for name, change := range map[string]func(*peersync.Options){
 		"plain http":  func(o *peersync.Options) { o.Peers = []string{"b=http://127.0.0.1:1"} },
