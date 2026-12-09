@@ -11,6 +11,41 @@
   ],
   "packageRules": [
     {
+      "description": "Keep Go patch updates available when a newer Go series also exists.",
+      "matchManagers": ["gomod", "dockerfile"],
+      "matchPackageNames": ["go", "golang"],
+      "separateMinorPatch": true
+    },
+    {
+      "description": "Raise the Go directive used to select the CI toolchain.",
+      "matchManagers": ["gomod"],
+      "matchDepTypes": ["golang"],
+      "matchPackageNames": ["go"],
+      "rangeStrategy": "bump"
+    },
+    {
+      "description": "Group Go patch releases for CI and the container builder, and propose them as soon as they are available.",
+      "matchManagers": ["gomod", "dockerfile"],
+      "matchPackageNames": ["go", "golang"],
+      "matchUpdateTypes": ["patch"],
+      "groupName": "Go toolchain patches",
+      "groupSlug": "go-toolchain-patches",
+      "commitMessageTopic": "Go toolchain patches",
+      "minimumReleaseAge": null,
+      "schedule": ["at any time"]
+    },
+    {
+      "description": "Propose x/net fixes as soon as they are available.",
+      "matchManagers": ["gomod"],
+      "matchPackageNames": ["golang.org/x/net"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "x/net updates",
+      "groupSlug": "golang-x-net",
+      "commitMessageTopic": "golang.org/x/net",
+      "minimumReleaseAge": null,
+      "schedule": ["at any time"]
+    },
+    {
       "description": "Track these APK floors through the regex manager so they are looked up only once.",
       "matchManagers": ["dockerfile"],
       "matchDatasources": ["apk"],
