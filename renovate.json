@@ -11,6 +11,39 @@
   ],
   "packageRules": [
     {
+      "description": "Raise the Go directive used to select the CI toolchain.",
+      "matchManagers": ["gomod"],
+      "matchDepTypes": ["golang"],
+      "matchPackageNames": ["go"],
+      "rangeStrategy": "bump"
+    },
+    {
+      "description": "Group Go patch releases for CI and the container builder, and propose them as soon as they are available.",
+      "matchManagers": ["gomod", "dockerfile"],
+      "matchPackageNames": ["go", "golang"],
+      "matchUpdateTypes": ["patch"],
+      "groupName": "Go toolchain patches",
+      "groupSlug": "go-toolchain-patches",
+      "commitMessageTopic": "Go toolchain patches",
+      "minimumReleaseAge": null,
+      "schedule": ["at any time"]
+    },
+    {
+      "description": "Track the indirect x/net module linked by gRPC without waiting for gRPC to update it.",
+      "matchManagers": ["gomod"],
+      "matchDepTypes": ["indirect"],
+      "matchPackageNames": ["golang.org/x/net"],
+      "enabled": true
+    },
+    {
+      "description": "Propose x/net fixes as soon as they are available.",
+      "matchManagers": ["gomod"],
+      "matchPackageNames": ["golang.org/x/net"],
+      "matchUpdateTypes": ["minor", "patch"],
+      "minimumReleaseAge": null,
+      "schedule": ["at any time"]
+    },
+    {
       "description": "Track these APK floors through the regex manager so they are looked up only once.",
       "matchManagers": ["dockerfile"],
       "matchDatasources": ["apk"],
@@ -28,7 +61,7 @@
       "commitMessageTopic": "Alpine runtime packages"
     },
     {
-      "description": "When changing the Alpine release branch, change the APK registry in the same PR.",
+      "description": "When changing the Alpine release branch, update the Go builder variant and APK registry in the same PR.",
       "matchManagers": ["dockerfile"],
       "matchDatasources": ["docker"],
       "matchPackageNames": ["alpine"],
