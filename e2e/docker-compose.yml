@@ -21,7 +21,7 @@ services:
   # The hosted-provider case: the same store behind TLS, so one image has to
   # serve both without a second flag to keep in sync.
   certs:
-    image: alpine/openssl:3.5.9
+    image: alpine/openssl:3.5.10
     volumes:
       - "certs:/certs"
       # A copy on the host, so the suite can trust the same CA when it
