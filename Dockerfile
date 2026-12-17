@@ -6,20 +6,19 @@ RUN go mod download
 COPY cmd ./cmd
 COPY internal ./internal
 
-# Build cgo against glibc on the target architecture, matching the runtime.
+# Build cgo against glibc on the target architecture.
 RUN CGO_ENABLED=1 go build -o /go/bin/aws-s3-reverse-proxy ./cmd/aws-s3-reverse-proxy
 
-FROM debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+FROM cgr.dev/chainguard/wolfi-base:latest@sha256:349d1adbd25aa286f696c7b98fecf82e61949dffb6bc10f408958125ef678464
 
 WORKDIR /proxy
 
-# Refresh runtime packages and keep the IDs used by existing cache volumes.
-RUN apt-get update && \
-    apt-get upgrade -y && \
-    apt-get install -y --no-install-recommends ca-certificates && \
-    rm -rf /var/lib/apt/lists/* && \
-    groupadd --system --gid 102 proxygroup && \
-    useradd --system --uid 101 --gid proxygroup --no-create-home --shell /usr/sbin/nologin proxyuser
+# Wolfi fixes CVE-2026-38753 and CVE-2026-38754 in BusyBox 1.38.0-r0.
+# Keep the IDs used by existing cache volumes.
+RUN apk upgrade --no-cache && \
+    apk add --no-cache 'busybox>=1.38.0-r0' && \
+    addgroup -S -g 102 proxygroup && \
+    adduser -S -D -u 101 -G proxygroup proxyuser
 
 USER proxyuser
 
