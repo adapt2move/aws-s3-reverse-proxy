@@ -50,7 +50,7 @@ spec:
       terminationGracePeriodSeconds: 45  # SHUTDOWN_DELAY + SHUTDOWN_TIMEOUT, plus a margin
       securityContext:
         runAsNonRoot: true
-        runAsUser: 65532                 # the image's user is named, not numeric; see below
+        runAsUser: 65532                 # use the same IDs for any mounted cache volume
         runAsGroup: 65532
         seccompProfile: {type: RuntimeDefault}
       containers:
@@ -130,11 +130,9 @@ spec:
 ```
 
 `readOnlyRootFilesystem` is safe: the proxy writes nothing outside
-`CACHE_DIR`. The image runs as a user called `proxyuser`, and the kubelet
-cannot check a user given by name against `runAsNonRoot`, so the pod sets a
-numeric one. Nothing in the image depends on which: the binary is readable
-by everybody, an `emptyDir` is writable by everybody, and Secret and
-ConfigMap files are readable by everybody unless `defaultMode` says otherwise.
+`CACHE_DIR`. The image and this example both use UID and GID 65532. Ensure
+any mounted cache volume is writable by the configured identity and that
+Secret and ConfigMap files are readable by it.
 
 Pin the image to a commit. Every build of `master` is published as
 `ghcr.io/adapt2move/aws-s3-reverse-proxy:<commit-sha>`, and `latest` moves
@@ -169,12 +167,9 @@ on its own is not behind that symlink.
 
 An edit reaches the pod once the kubelet has synced the ConfigMap, which can
 take about a minute, and the proxy picks it up at the next
-`POLICY_RELOAD_INTERVAL` (`30s`). To apply it right away, send the process a
-`SIGHUP`. It is PID 1 in the container:
-
-```sh
-kubectl exec deploy/s3proxy -- kill -HUP 1
-```
+`POLICY_RELOAD_INTERVAL` (`30s`). The proxy also reloads on `SIGHUP` if
+your container tooling can deliver the signal. The distroless image has
+no `kill` utility for use with `kubectl exec`.
 
 A policy that fails validation is **rejected**, and the one loaded before it
 keeps serving. The only sign is a log line at error level and
@@ -311,6 +306,12 @@ proxy cannot create anything in it: it refuses to start rather than serve
 without the cache it was told to use. Set `fsGroup` in the pod's security
 context, matching `runAsGroup`. The cache is emptied at every start whatever
 the volume, so a persistent one buys nothing.
+
+When upgrading a deployment that used the old image default of UID 101 and
+GID 102, mount a fresh cache volume or update ownership of the existing
+cache directory and its contents to `65532:65532` before starting the proxy.
+The proxy repopulates the cache as it serves requests. Objects in the
+upstream bucket are unaffected.
 
 ### More than one replica
 
