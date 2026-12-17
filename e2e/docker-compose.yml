@@ -161,7 +161,7 @@ services:
     image: *test-tools-image
     user: "0:0"
     entrypoint: ["/bin/chown"]
-    command: ["-R", "101:102", "/var/cache/s3proxy", "/var/cache/s3proxy-ssec"]
+    command: ["-R", "65532:65532", "/var/cache/s3proxy", "/var/cache/s3proxy-ssec"]
     volumes: ["cache:/var/cache/s3proxy", "ssec-cache:/var/cache/s3proxy-ssec"]
 
   # Variant D — variant A's identity scheme with the local object cache on.

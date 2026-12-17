@@ -13,8 +13,7 @@ FROM gcr.io/distroless/base-nossl-debian13:nonroot@sha256:a6d287ece9070d33e24682
 
 WORKDIR /proxy
 
-# Keep the numeric IDs used by existing cache volumes.
-USER 101:102
+USER 65532:65532
 
 COPY --from=build /go/bin/aws-s3-reverse-proxy /proxy
 

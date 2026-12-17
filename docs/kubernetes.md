@@ -130,9 +130,9 @@ spec:
 ```
 
 `readOnlyRootFilesystem` is safe: the proxy writes nothing outside
-`CACHE_DIR`. The image defaults to UID 101 and GID 102. This example overrides
-them with 65532. Ensure any mounted cache volume is writable by the configured
-identity and that Secret and ConfigMap files are readable by it.
+`CACHE_DIR`. The image and this example both use UID and GID 65532. Ensure
+any mounted cache volume is writable by the configured identity and that
+Secret and ConfigMap files are readable by it.
 
 Pin the image to a commit. Every build of `master` is published as
 `ghcr.io/adapt2move/aws-s3-reverse-proxy:<commit-sha>`, and `latest` moves
@@ -306,6 +306,12 @@ proxy cannot create anything in it: it refuses to start rather than serve
 without the cache it was told to use. Set `fsGroup` in the pod's security
 context, matching `runAsGroup`. The cache is emptied at every start whatever
 the volume, so a persistent one buys nothing.
+
+When upgrading a deployment that used the old image default of UID 101 and
+GID 102, mount a fresh cache volume or update ownership of the existing
+cache directory and its contents to `65532:65532` before starting the proxy.
+The proxy repopulates the cache as it serves requests. Objects in the
+upstream bucket are unaffected.
 
 ### More than one replica
 
