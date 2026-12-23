@@ -80,7 +80,8 @@ const (
 	// from a warm cache through an outage. Remembered listings are kept;
 	// they are only ever served while the object store does not answer.
 	// Staleness stays bounded by --cache-max-age and
-	// --list-fallback-max-age, as it is without peer sync.
+	// --list-fallback-max-age, as it is without peer sync; an immutable
+	// object has no such bound (see cache.Options.Immutable).
 	GapRevalidate GapPolicy = "revalidate"
 	// GapStrict makes every cached object stale and does not serve it until
 	// the object store confirmed it, and drops every remembered listing. No

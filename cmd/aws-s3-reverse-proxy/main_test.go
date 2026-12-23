@@ -239,6 +239,30 @@ func TestStartupRejectsAListingFallbackWithoutBounds(t *testing.T) {
 	}
 }
 
+func TestImmutablePatternsMatchTheUpstreamKey(t *testing.T) {
+	immutable, err := immutableKeys([]string{"bucket/tenants/*/data/**/ducklake-*.parquet"})
+	require.NoError(t, err)
+	assert.True(t, immutable("bucket/tenants/a/data/main/t/ducklake-1-delete.parquet"))
+	assert.True(t, immutable("bucket/tenants/a/data/main/t/year=2026/ducklake-1.parquet"))
+	for _, key := range []string{
+		"other/tenants/a/data/main/t/ducklake-1.parquet",
+		"bucket/tenants/a/sessions/data/x/ducklake-1.parquet",
+		"bucket/tenants/a/data/main/t/upload.parquet",
+		"bucket/tmp/mails/attachments/data/x/ducklake-1.parquet",
+	} {
+		assert.False(t, immutable(key), key)
+	}
+
+	none, err := immutableKeys(nil)
+	require.NoError(t, err)
+	assert.False(t, none("bucket/anything"))
+
+	opts := baseOptions(t)
+	opts.CacheDir, opts.CacheImmutable = t.TempDir(), []string{"/bucket/data/**"}
+	_, _, _, err = buildProxy(opts)
+	assert.ErrorContains(t, err, "--cache-immutable")
+}
+
 // The list index crawls the object store on its own, so a configuration that
 // would make it crawl in a tight loop, or never have a usable inventory, is
 // refused rather than started.

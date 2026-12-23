@@ -53,6 +53,11 @@ type Options struct {
 	// something outside this process changes an object.
 	MaxAge time.Duration
 
+	// Immutable names the keys whose object never changes once written, so
+	// MaxAge does not apply to them. A write, a purge and ExpireAll still
+	// do. Nil means none.
+	Immutable func(key string) bool
+
 	Logf func(format string, args ...any)
 
 	// Now is the clock, for tests.
@@ -87,11 +92,12 @@ const (
 // Cache is a set of cached upstream responses on local disk. It is safe for
 // concurrent use.
 type Cache struct {
-	store  *filestore.Store
-	maxAge time.Duration
-	maxObj int64
-	now    func() time.Time
-	logf   func(string, ...any)
+	store     *filestore.Store
+	maxAge    time.Duration
+	immutable func(key string) bool
+	maxObj    int64
+	now       func() time.Time
+	logf      func(string, ...any)
 
 	// mu guards pending, which only ever holds the keys with a write or a
 	// fill in flight — never the cache's contents.
@@ -176,9 +182,14 @@ func New(opts Options) (*Cache, error) {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
+	immutable := opts.Immutable
+	if immutable == nil {
+		immutable = func(string) bool { return false }
+	}
 	return &Cache{
 		store:       store,
 		maxAge:      opts.MaxAge,
+		immutable:   immutable,
 		maxObj:      store.MaxObjectSize(),
 		now:         opts.Now,
 		logf:        logf,
@@ -289,7 +300,7 @@ func (c *Cache) Get(key string) (*Entry, Result) {
 		gapEpoch: gapEpoch,
 		body:     reader,
 	}
-	if c.maxAge > 0 && entry.Age > c.maxAge {
+	if c.maxAge > 0 && entry.Age > c.maxAge && !c.immutable(key) {
 		return entry, Stale
 	}
 	if floor := c.unverifiedBefore.Load(); floor > 0 && knownCurrent < floor {

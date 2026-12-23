@@ -300,7 +300,7 @@ func (p *Policy) compileRules(rules []RuleConfig) error {
 	p.rules = make([]compiledRule, 0, len(rules))
 	for i, rule := range rules {
 		where := fmt.Sprintf("policy: rule %d (pathPattern %q)", i, rule.PathPattern)
-		re, err := compilePathPattern(rule.PathPattern)
+		re, err := CompilePathPattern(rule.PathPattern)
 		if err != nil {
 			return fmt.Errorf("%s: %v", where, err)
 		}
@@ -374,7 +374,7 @@ func renderTemplate(tmpl string, values map[string]string) string {
 	})
 }
 
-// compilePathPattern turns a glob path pattern into an anchored regular
+// CompilePathPattern turns a glob path pattern into an anchored regular
 // expression over client-facing object keys:
 //
 //	**  any sequence of characters, including `/` (crosses segments)
@@ -387,7 +387,7 @@ func renderTemplate(tmpl string, values map[string]string) string {
 // `(?s)` makes `.` match newlines too: an S3 key may legitimately contain
 // one, and a key that slips past `**` because of it would be a hole in the
 // pattern rather than a stricter match.
-func compilePathPattern(pattern string) (*regexp.Regexp, error) {
+func CompilePathPattern(pattern string) (*regexp.Regexp, error) {
 	if pattern == "" {
 		return nil, fmt.Errorf("pathPattern must not be empty")
 	}
