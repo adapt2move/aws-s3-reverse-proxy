@@ -401,11 +401,11 @@ func TestAnObjectTooLargeForTheCacheIsStillServed(t *testing.T) {
 
 // expiringProxy is a caching deployment with a hand-wound clock, so a test
 // about expiry does not have to wait for it.
-func expiringProxy(t *testing.T, maxAge time.Duration) (*Handler, *fakeUpstream, *cache.Cache, func(time.Duration)) {
+func expiringProxy(t *testing.T, maxAge time.Duration, options ...func(*cache.Options)) (*Handler, *fakeUpstream, *cache.Cache, func(time.Duration)) {
 	t.Helper()
 	var mu sync.Mutex
 	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
-	objectCache, err := cache.New(cache.Options{
+	cacheOptions := cache.Options{
 		Dir: t.TempDir(), MaxBytes: 8 << 20,
 		MaxObjectSize: 1 << 20,
 		MaxAge:        maxAge,
@@ -414,7 +414,11 @@ func expiringProxy(t *testing.T, maxAge time.Duration) (*Handler, *fakeUpstream,
 			defer mu.Unlock()
 			return now
 		},
-	})
+	}
+	for _, option := range options {
+		option(&cacheOptions)
+	}
+	objectCache, err := cache.New(cacheOptions)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = objectCache.Close() })
 
@@ -455,6 +459,64 @@ func TestAnExpiredEntryIsRevalidatedRatherThanRefetched(t *testing.T) {
 	// And it is fresh again, so the next read does not ask a second time.
 	assert.Equal(t, "HIT", getObject(t, h, tenantA, "rw", "/bucket/datasets/a.csv", nil).Header.Get("X-Cache"))
 	assert.Equal(t, 2, upstream.count())
+}
+
+// An object that is never replaced needs no asking, however old its entry is:
+// the read has to work while the object store is down. What does change it, a
+// delete through this proxy or a gap in what the peer announced, still counts.
+func TestAnImmutableObjectIsServedWithoutAskingTheObjectStore(t *testing.T) {
+	const immutable, mutable = "/bucket/datasets/lake/part.parquet", "/bucket/datasets/a.csv"
+	h, upstream, objectCache, advance := expiringProxy(t, time.Minute, func(o *cache.Options) {
+		o.Immutable = func(key string) bool { return strings.HasPrefix(key, "bucket/"+tenantA+"/datasets/lake/") }
+	})
+	read := func(target string) *http.Response { return getObject(t, h, tenantA, "rw", target, nil) }
+	servesObject(upstream, "contents", nil)
+	require.Equal(t, http.StatusOK, read(immutable).StatusCode)
+	require.Equal(t, http.StatusOK, read(mutable).StatusCode)
+
+	advance(24 * time.Hour)
+	upstream.mu.Lock()
+	upstream.respond = func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusServiceUnavailable) }
+	upstream.mu.Unlock()
+	before := upstream.count()
+
+	cached := read(immutable)
+	require.Equal(t, http.StatusOK, cached.StatusCode)
+	assert.Equal(t, "HIT", cached.Header.Get("X-Cache"))
+	assert.Equal(t, "contents", readBody(t, cached))
+	assert.Equal(t, before, upstream.count(), "the object store was not asked")
+	assert.Equal(t, http.StatusServiceUnavailable, read(mutable).StatusCode, "any other object still expires")
+
+	servesObject(upstream, "contents", nil)
+	objectCache.ExpireAll(true)
+	assert.Equal(t, "REVALIDATED", read(immutable).Header.Get("X-Cache"), "a gap may have hidden a delete")
+
+	objectCache.Invalidate("bucket/" + tenantA + "/datasets/lake/part.parquet")
+	assert.Equal(t, "MISS", read(immutable).Header.Get("X-Cache"))
+}
+
+// Once the object store said an object is gone, an outage must not bring its
+// cached copy back, which nothing but its age would otherwise prevent.
+func TestAnObjectTheStoreSaidIsGoneStaysGoneDuringAnOutage(t *testing.T) {
+	const target = "/bucket/datasets/lake/part.parquet"
+	h, upstream, objectCache, advance := expiringProxy(t, time.Minute, func(o *cache.Options) {
+		o.Immutable = func(string) bool { return true }
+	})
+	answerWith := func(status int) {
+		upstream.mu.Lock()
+		defer upstream.mu.Unlock()
+		upstream.respond = func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(status) }
+	}
+	servesObject(upstream, "contents", nil)
+	require.Equal(t, http.StatusOK, getObject(t, h, tenantA, "rw", target, nil).StatusCode)
+
+	advance(time.Hour)
+	objectCache.ExpireAll(true)
+	answerWith(http.StatusNotFound)
+	require.Equal(t, http.StatusNotFound, getObject(t, h, tenantA, "rw", target, nil).StatusCode)
+
+	answerWith(http.StatusServiceUnavailable)
+	assert.Equal(t, http.StatusServiceUnavailable, getObject(t, h, tenantA, "rw", target, nil).StatusCode)
 }
 
 func TestAHeadOvertakenByASyncGapDoesNotServeTheOldBody(t *testing.T) {

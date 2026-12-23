@@ -318,7 +318,8 @@ upstream bucket are unaffected.
 Each pod has its own cache, and a write through one pod does not invalidate
 what another has cached. Read-after-write then only holds for a client that
 reads through the pod it wrote through; through any other it can read the
-previous version for up to `CACHE_MAX_AGE`. The README explains why, in
+previous version for up to `CACHE_MAX_AGE`, and a deleted object that
+`CACHE_IMMUTABLE` names until it is evicted. The README explains why, in
 [More than one replica](../README.md#more-than-one-replica). On Kubernetes
 that leaves three ways to run it:
 

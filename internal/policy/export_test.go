@@ -9,7 +9,6 @@ package policy
 // compiler or a prefix validator is far better pinned down directly than
 // through a request.
 var (
-	CompilePathPattern        = compilePathPattern
 	ValidateRenderedKeyPrefix = validateRenderedKeyPrefix
 	RenderTemplate            = renderTemplate
 	LoadFile                  = loadFile

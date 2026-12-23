@@ -303,6 +303,11 @@ func (h *Handler) stillCurrent(r *http.Request, proxyReq *http.Request, entry *c
 	}()
 	switch status := resp.StatusCode; {
 	case status == http.StatusOK:
+	case status == http.StatusNotFound:
+		// Kept, a deleted object could be served again as unverified once
+		// the object store fails.
+		h.cfg.Cache.Invalidate(st.cacheKey)
+		return false, true
 	case status >= 500, status == http.StatusTooManyRequests, status == http.StatusRequestTimeout:
 		return false, false
 	default:

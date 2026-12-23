@@ -58,6 +58,7 @@ type Options struct {
 	CacheMaxEntries    int
 	CacheMaxObjectSize int64
 	CacheMaxAge        time.Duration
+	CacheImmutable     []string
 	CacheWrites        bool
 	CacheRangeFills    bool
 	CachePurgeToken    string
@@ -159,6 +160,7 @@ func Parse() Options {
 	kingpin.Flag("cache-max-entries", "how many objects the cache may hold, 0 for no limit; each one costs about 150 bytes of memory plus its key (env - CACHE_MAX_ENTRIES)").Envar("CACHE_MAX_ENTRIES").Default("0").IntVar(&opts.CacheMaxEntries)
 	kingpin.Flag("cache-max-object-size", "largest object the cache will accept; bigger ones are proxied without being stored (env - CACHE_MAX_OBJECT_SIZE)").Envar("CACHE_MAX_OBJECT_SIZE").Default("67108864").Int64Var(&opts.CacheMaxObjectSize)
 	kingpin.Flag("cache-max-age", "how long a cached object may be served before it is checked against the object store; 0 disables expiry entirely, which assumes this proxy is the only writer (env - CACHE_MAX_AGE)").Envar("CACHE_MAX_AGE").Default("10m").DurationVar(&opts.CacheMaxAge)
+	kingpin.Flag("cache-immutable", "bucket/key pattern of objects that are never replaced once written, which --cache-max-age then does not apply to; repeatable, the key is the upstream one, tenant prefix included (env - CACHE_IMMUTABLE, one per line)").Envar("CACHE_IMMUTABLE").PlaceHolder("bucket/*/data/**").StringsVar(&opts.CacheImmutable)
 	kingpin.Flag("cache-writes", "also cache the body of an accepted upload, so writing an object leaves it cached (env - CACHE_WRITES)").Envar("CACHE_WRITES").Default("true").BoolVar(&opts.CacheWrites)
 	kingpin.Flag("cache-range-fills", "fetch the whole object in the background when a ranged read misses; without it a client that only reads ranges never fills the cache (env - CACHE_RANGE_FILLS)").Envar("CACHE_RANGE_FILLS").Default("true").BoolVar(&opts.CacheRangeFills)
 	// Retired with the segment files they sized: the cache keeps one file

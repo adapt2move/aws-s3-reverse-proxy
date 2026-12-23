@@ -8,9 +8,12 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"os/signal"
+	"regexp"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -227,12 +230,17 @@ func buildCache(opts config.Options) (*cache.Cache, error) {
 	if !opts.CacheEnabled() {
 		return nil, nil
 	}
+	immutable, err := immutableKeys(opts.CacheImmutable)
+	if err != nil {
+		return nil, err
+	}
 	c, err := cache.New(cache.Options{
 		Dir:           opts.CacheDir,
 		MaxBytes:      opts.CacheMaxBytes,
 		MaxEntries:    opts.CacheMaxEntries,
 		MaxObjectSize: opts.CacheMaxObjectSize,
 		MaxAge:        opts.CacheMaxAge,
+		Immutable:     immutable,
 		Logf:          func(format string, args ...any) { log.Warnf(format, args...) },
 	})
 	if err != nil {
@@ -252,6 +260,25 @@ func buildCache(opts config.Options) (*cache.Cache, error) {
 		}
 	})
 	return c, nil
+}
+
+// immutableKeys turns the --cache-immutable patterns into a test for cache
+// keys, which have the same bucket/key form.
+func immutableKeys(patterns []string) (func(key string) bool, error) {
+	var matchers []*regexp.Regexp
+	for _, pattern := range patterns {
+		if pattern = strings.TrimSpace(pattern); pattern == "" {
+			continue
+		}
+		re, err := policy.CompilePathPattern(pattern)
+		if err != nil {
+			return nil, fmt.Errorf("--cache-immutable %q: %w", pattern, err)
+		}
+		matchers = append(matchers, re)
+	}
+	return func(key string) bool {
+		return slices.ContainsFunc(matchers, func(re *regexp.Regexp) bool { return re.MatchString(key) })
+	}, nil
 }
 
 // buildListFallback creates the listing fallback, or returns nil when it was
@@ -526,6 +553,10 @@ func logCacheStartup(opts config.Options) {
 	if opts.CacheMaxAge > 0 {
 		log.Infof("After %s a cached object is checked against the object store, and only re-fetched if it changed.",
 			opts.CacheMaxAge)
+		if len(opts.CacheImmutable) > 0 {
+			log.Infof("Except objects matching %s, which are served without checking: only writes through "+
+				"this proxy invalidate them.", strings.Join(opts.CacheImmutable, ", "))
+		}
 	} else {
 		log.Warnf("Cached objects never expire (--cache-max-age=0): only writes through this proxy invalidate them. " +
 			"If anything else writes to the bucket, an object can be served stale indefinitely — " +

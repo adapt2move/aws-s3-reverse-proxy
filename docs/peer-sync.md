@@ -138,7 +138,8 @@ staleness and reading while the object store is down:
     marked `X-Cache: UNVERIFIED`. Remembered listings are kept: they are only
     ever served while the object store does not answer anyway. Staleness
     after a gap is then bounded by `--cache-max-age` and
-    `--list-fallback-max-age`, exactly as without peer sync.
+    `--list-fallback-max-age`, exactly as without peer sync. An object named
+    by `--cache-immutable` has no such bound.
   * **`strict`**. Every cached object becomes stale and is not served until
     the object store has confirmed it; every remembered listing is dropped. A
     missed invalidation is never served, and a gap during an outage costs the
@@ -152,15 +153,19 @@ A gap is counted in `s3proxy_peer_sync_gaps_total` and logged.
 Only crashes and long partitions cause gaps; a rolling update does not. The
 window that remains without a gap is the delivery latency: a write
 acknowledged by one pod in the instant before it crashes may never reach the
-other.
+other. The other then serves its copy for up to `--cache-max-age`, or, for an
+object named by `--cache-immutable`, until the crashed pod returns and its
+return is treated as a gap.
 
 ### What a partition does
 
 If the two pods cannot reach each other but both keep serving clients and
 writing to the object store, each serves what it cached for up to
 `--cache-max-age` regardless of the other's writes — the situation without
-peer sync. Nothing here makes it worse, and as soon as the partition heals the
-queued announcements are delivered, or the overflow is a gap.
+peer sync. An object named by `--cache-immutable` has no such limit, so one
+deleted through one pod stays readable through the other until the partition
+heals. As soon as it does, the queued announcements are delivered, or the
+overflow is a gap.
 
 ## Configuration
 

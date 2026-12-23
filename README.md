@@ -308,11 +308,12 @@ practice.
 | `--cache-max-bytes` (`CACHE_MAX_BYTES`) | 1 GiB | the most disk the cache ever uses, writes in progress included |
 | `--cache-max-object-size` (`CACHE_MAX_OBJECT_SIZE`) | 64 MiB | largest object accepted; bigger ones are proxied without being stored |
 | `--cache-max-age` (`CACHE_MAX_AGE`) | `10m` | how long an object is served before it is checked against the object store; `0s` disables expiry entirely |
+| `--cache-immutable` (`CACHE_IMMUTABLE`) | none | `bucket/key` pattern of objects that are never replaced once written, served without that check; repeatable, see [Immutable objects](#immutable-objects) |
 | `--cache-writes` (`CACHE_WRITES`) | `true` | also cache the body of an accepted upload |
 | `--cache-range-fills` (`CACHE_RANGE_FILLS`) | `true` | fetch the whole object in the background when a ranged read misses |
 | `--cache-max-entries` (`CACHE_MAX_ENTRIES`) | `0` | object count limit; `0` for none. Budget ~150 bytes of memory each, plus the length of its key |
 
-The last one is an expert knob. The first six are the ones a deployment
+The last one is an expert knob. The first seven are the ones a deployment
 actually turns.
 
 `--cache-segment-size` and `--cache-inline-max-size` are retired along with
@@ -649,6 +650,27 @@ garbage — the offsets no longer describe the file. Whole objects are cached,
 revalidated and invalidated atomically, so this cannot happen within the
 proxy; it is a reason to take an external writer seriously rather than to set
 `--cache-max-age` loosely.
+
+### Immutable objects
+
+Some writers never replace an object: DuckLake, for one, gives every data file
+a new UUID name. Asking whether such an object has changed costs a round trip
+for an answer that is always no, and fails the read when the object store is
+down. `--cache-immutable` names them, and `--cache-max-age` no longer applies:
+
+```
+--cache-immutable='bucket/tenants/*/data/**/ducklake-*.parquet'
+```
+
+A pattern matches the bucket and the **upstream** key, tenant prefix included,
+in the glob syntax of the policy's `pathPattern`. `CACHE_IMMUTABLE` takes one
+pattern per line.
+
+Writes and deletes through the proxy, a purge and a
+[peer sync gap](docs/peer-sync.md#gaps-and-the-trade-off-they-force) still
+apply to these objects. A delete the replica does not learn about is not
+noticed until the entry is evicted: do not name objects a lifecycle rule
+expires, and run several replicas only with `--peer-sync`.
 
 ### More than one replica
 
